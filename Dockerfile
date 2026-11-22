@@ -6,7 +6,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG CUDA_ARCH=70
 ARG BUILD_JOBS=2
 RUN apt-get update && apt-get install --yes --no-install-recommends \
-        build-essential ca-certificates cmake git ninja-build pkg-config \
+        build-essential ca-certificates cmake git ninja-build pkg-config python3 \
         libavcodec-dev libavformat-dev libavutil-dev libcurl4-openssl-dev libswscale-dev libopenblas-serial-dev \
     && rm -rf /var/lib/apt/lists/*
 

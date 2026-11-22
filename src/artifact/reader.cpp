@@ -302,12 +302,22 @@ public:
         : directory_(directory), file_(file), payload_start_(payload_start) {
         // v3 has no weights-profile field. Register this published QUASAR artifact by its
         // container identity, never by its filename or a representative tensor's format.
+        // sabatech: also register the SabaTech uncensored orcarouter (Qwen3.8-27B NVFP4
+        // Text+Vision+MTP+proposal, same recipe family) so it takes the QUASAR load
+        // profile and unlocks volta-fast-decode; numerically validated in campaign v23e.
         constexpr std::array<std::byte, 16> quasar_id = {
             std::byte{0x39}, std::byte{0xbe}, std::byte{0x22}, std::byte{0x99},
             std::byte{0xc2}, std::byte{0xb9}, std::byte{0x45}, std::byte{0x12},
             std::byte{0xab}, std::byte{0xd5}, std::byte{0x1f}, std::byte{0xfe},
             std::byte{0x07}, std::byte{0x98}, std::byte{0x30}, std::byte{0xf2}};
-        quasar_ = std::equal(quasar_id.begin(), quasar_id.end(), file_.data() + 16);
+        constexpr std::array<std::byte, 16> sabatech_orcarouter_unc_id = {
+            std::byte{0x7d}, std::byte{0x9a}, std::byte{0x7a}, std::byte{0xc8},
+            std::byte{0x6c}, std::byte{0xe4}, std::byte{0x4a}, std::byte{0x60},
+            std::byte{0xb0}, std::byte{0x99}, std::byte{0xda}, std::byte{0xf3},
+            std::byte{0x09}, std::byte{0xd9}, std::byte{0x5c}, std::byte{0x07}};
+        quasar_ = std::equal(quasar_id.begin(), quasar_id.end(), file_.data() + 16) ||
+                  std::equal(sabatech_orcarouter_unc_id.begin(),
+                             sabatech_orcarouter_unc_id.end(), file_.data() + 16);
         if (!directory_.is_object() || !directory_.contains("metadata") ||
             !directory_.at("metadata").is_object() ||
             directory_.at("metadata").value("name", "") != "qwen3.8-27b") {

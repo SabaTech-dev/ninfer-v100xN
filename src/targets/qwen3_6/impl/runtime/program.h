@@ -33,6 +33,7 @@ using RewriteCheckpointKind = qwen3_6::RewriteCheckpointKind;
 using RewriteCheckpointSpec = qwen3_6::RewriteCheckpointSpec;
 
 struct ArchivedPrefix;
+struct SuspendedPrefill;
 
 using ReusePath = ninfer::PrefixReusePath;
 
@@ -84,6 +85,9 @@ struct RequestPlanImpl<NINFER_QWEN36_VARIANT> {
     NINFER_QWEN36_RUNTIME_NS::MtpBridgeMode mtp_bridge =
         NINFER_QWEN36_RUNTIME_NS::MtpBridgeMode::None;
     std::shared_ptr<const NINFER_QWEN36_RUNTIME_NS::ArchivedPrefix> archived_prefix;
+    // Request-owned continuation of a suspended prefill (full preemption); consumed by the
+    // ReusePath::ResumePrefill branch of start_prefill_lane.
+    std::shared_ptr<const NINFER_QWEN36_RUNTIME_NS::SuspendedPrefill> suspended;
     bool prepare_mtp = false;
     bool capture_prefix_checkpoints = false;
     std::optional<NINFER_QWEN36_RUNTIME_NS::VisionPrefillPlan> vision;
@@ -123,6 +127,9 @@ enum class Lifecycle : std::uint8_t {
     Active,
     Pending,
     Complete,
+    // Diagnostic-only: the lane's Request/SequenceState are torn down; the request itself
+    // waits in the executor's pending queue with its parked continuation.
+    Suspended,
 };
 
 struct RewriteCheckpoint {
@@ -158,6 +165,26 @@ struct PrefixKVChunk {
     std::uint32_t pages = 0;
     std::array<std::vector<std::byte>, kMaximumExecutionDevices> text;
     std::array<std::vector<std::byte>, kMaximumExecutionDevices> backend;
+};
+
+// Exact mid-prefill continuation parked with a suspended request (full preemption). Owns
+// host images in the existing PrefixCheckpoint / PrefixKVChunk formats; never enters
+// prefix_history. Produced complete by suspend_prefill_lane and consumed by the
+// ReusePath::ResumePrefill branch of start_prefill_lane.
+struct SuspendedPrefill {
+    std::uint32_t cursor             = 0; // F: the exact frontier the suffix resumes from
+    std::uint32_t base               = 0; // original reuse base
+    std::uint32_t mtp_valid          = 0;
+    std::uint32_t initial_mtp_extent = 0;
+    std::int32_t rope_delta          = 0;
+    bool prepare_mtp                = false;
+    bool capture_prefix_checkpoints = false;
+    PrefixCheckpoint checkpoint; // GDN slots (all ranks) + rank 0 tail hidden at F
+    std::vector<std::shared_ptr<const PrefixKVChunk>> chunks; // text [+ backend] per rank
+    std::vector<TokenId> ledger;
+    qwen3_6::detail::ResidentPrefixIdentity prefix_identity;
+    std::size_t host_bytes       = 0; // charged against the lane budget
+    std::uint32_t suspension_count = 0;
 };
 
 struct ArchivedPrefix {
@@ -254,6 +281,8 @@ struct RequestControl {
         std::uint32_t cursor             = 0;
         std::uint32_t prompt_tokens      = 0;
         std::uint32_t initial_mtp_extent = 0;
+        // Tail column of the last processed chunk; the suspension checkpoint captures at it.
+        std::uint32_t last_tail_column   = 0;
         double elapsed_seconds           = 0.0;
         bool prepare_mtp                 = false;
         bool capture_prefix_checkpoints  = false;
@@ -334,7 +363,9 @@ public:
                       const runtime::ResolvedExecutionOptions& options);
     [[nodiscard]] RequestPlan plan_request_for_lane(std::uint32_t lane,
                                                     const PreparedPromptData& prompt,
-                                                    const RequestBasePlan& base);
+                                                    const RequestBasePlan& base,
+                                                    const std::shared_ptr<const SuspendedPrefill>&
+                                                        suspended = {});
     [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept;
     [[nodiscard]] bool
     can_admit_lane_after_retained_eviction(std::uint32_t lane,
@@ -344,6 +375,13 @@ public:
                                                                 PreparedPromptData&& prompt,
                                                                 RequestPlan&& plan,
                                                                 runtime::TransientRegion transient);
+    // Full preemption: whether the prefill owner may be suspended at its current chunk
+    // boundary (scope guards of the design §8), and the suspension itself (P1).
+    [[nodiscard]] bool can_suspend_lane(std::uint32_t lane) const noexcept;
+    // Tears the prefill owner down at its current chunk boundary and returns its exact
+    // continuation; the owned prompt is moved into prompt_out for the executor to re-queue.
+    [[nodiscard]] SuspendedPrefill suspend_prefill_lane(std::uint32_t lane,
+                                                        PreparedPromptData& prompt_out);
     [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,

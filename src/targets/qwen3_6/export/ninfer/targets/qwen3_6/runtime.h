@@ -41,6 +41,41 @@ template <class Variant>
 class ProgramImpl;
 } // namespace detail
 
+// Opaque handle to the exact continuation of a suspended prefill (full preemption). It is
+// produced by Program::suspend_prefill_lane, owned by the suspended request, and handed back
+// through Program::plan_request_for_lane when the request is replanned; callers never inspect
+// its contents. The payload is variant-private and type-erased behind shared_ptr<const void>.
+class SuspendedPrefill {
+public:
+    SuspendedPrefill() noexcept = default;
+
+    [[nodiscard]] bool valid() const noexcept { return impl_ != nullptr; }
+    // Chunk frontier the continuation resumes from, and the parked host bytes (charged to
+    // the lane budget); both exposed for runtime statistics and log events.
+    [[nodiscard]] std::uint32_t frontier_tokens() const noexcept { return frontier_tokens_; }
+    [[nodiscard]] std::size_t host_bytes() const noexcept { return host_bytes_; }
+
+private:
+    template <class Variant>
+    friend class Program;
+    friend struct SuspendedPrefillTestAccess;
+    std::shared_ptr<const void> impl_;
+    std::uint32_t frontier_tokens_ = 0;
+    std::size_t host_bytes_        = 0;
+};
+
+// Repository-test seam: builds a handle that reports valid() without a variant payload.
+// Executor tests use it to script suspension/resume on mock programs.
+struct SuspendedPrefillTestAccess {
+    static SuspendedPrefill make(std::uint32_t frontier_tokens, std::size_t host_bytes) {
+        SuspendedPrefill handle;
+        handle.impl_ = std::shared_ptr<const void>(std::make_shared<const char>());
+        handle.frontier_tokens_ = frontier_tokens;
+        handle.host_bytes_      = host_bytes;
+        return handle;
+    }
+};
+
 template <class Variant>
 class SequencePlanner;
 
@@ -155,6 +190,12 @@ public:
     [[nodiscard]] RequestPlan<Variant> plan_request_for_lane(std::uint32_t lane,
                                                              const PreparedPrompt& prompt,
                                                              const RequestBasePlan<Variant>& base);
+    // Full preemption: replans a request that carries the continuation of its own suspended
+    // prefill. The continuation competes with resident/history hits by frontier length.
+    [[nodiscard]] RequestPlan<Variant>
+    plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
+                          const RequestBasePlan<Variant>& base,
+                          const SuspendedPrefill& suspended);
     [[nodiscard]] bool can_admit_lane(std::uint32_t lane,
                                       const RequestPlan<Variant>& plan) const noexcept;
     [[nodiscard]] bool
@@ -165,6 +206,12 @@ public:
                                                                 PreparedPrompt&& prompt,
                                                                 RequestPlan<Variant>&& plan,
                                                                 runtime::TransientRegion transient);
+    // Full preemption: whether the prefill owner may be suspended at its current chunk
+    // boundary, and the suspension itself. The owned prompt is reinstalled into prompt_out
+    // (a shell emptied by start_prefill_lane) so the owner can re-queue the request.
+    [[nodiscard]] bool can_suspend_lane(std::uint32_t lane) const noexcept;
+    [[nodiscard]] SuspendedPrefill suspend_prefill_lane(std::uint32_t lane,
+                                                        PreparedPrompt& prompt_out);
     [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,

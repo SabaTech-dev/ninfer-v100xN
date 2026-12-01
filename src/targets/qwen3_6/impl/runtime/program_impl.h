@@ -28,6 +28,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+std::uint32_t prefix_page_count(std::uint32_t tokens) noexcept {
+    return tokens == 0 ? 0 : 1 + (tokens - 1) / kPagedKVPageSize;
+}
+
 std::int32_t checked_i32(std::uint32_t value, const char* label) {
     if (value > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::overflow_error(label);
@@ -870,6 +874,55 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             }
             if (base == prompt_tokens) { copy_tail(sequence, sequence.rewrite_checkpoint_hidden); }
             sequence.ledger.resize(base);
+        } else if (request_plan.reuse == ReusePath::ResumePrefill) {
+            // Exact continuation of a suspended prefill (full preemption): a fresh bundle
+            // receives the parked pages [0, F), the GDN/hidden checkpoint image is
+            // reinstalled, and the suffix continues from the same chunk frontier.
+            if (!request_plan.suspended) {
+                throw std::logic_error("resume plan carries no suspended continuation");
+            }
+            const SuspendedPrefill& suspended = *request_plan.suspended;
+            if (suspended.cursor != base || base == 0 || base >= prompt_tokens) {
+                throw std::logic_error("suspended continuation does not match the planned frontier");
+            }
+            sequence.deferred_prefix_state.reset();
+            sequence.kv.reset();
+            reserve_sequence_kv(sequence, request_plan.text_kv_page_entitlement,
+                                request_plan.backend_kv_page_entitlement);
+            const std::uint32_t mtp_base =
+                speculative_backend == SpeculativeBackend::Mtp ? suspended.mtp_valid : 0U;
+            materialize_sequence_kv(sequence, base, mtp_base);
+            const auto pages     = prefix_page_count(base);
+            const auto mtp_pages = prefix_page_count(mtp_base);
+            for (const auto& chunk : suspended.chunks) {
+                if (chunk->first_page >= pages) { break; }
+                // Chunk images are plane/head-major; import complete chunks (private page
+                // tail included) exactly as the archived-prefix transport does.
+                const auto restore = [&](PagedKVAllocation& text,
+                                          std::optional<PagedKVAllocation>& backend,
+                                          DeviceContext& ctx, int rank) {
+                    const ScopedDevice scope(ctx.device);
+                    const auto count = std::min(chunk->pages, pages - chunk->first_page);
+                    text.import_page_prefix(chunk->first_page, count, chunk->pages,
+                                            chunk->text[rank], ctx.stream);
+                    if (backend && chunk->first_page < mtp_pages) {
+                        const auto bcount =
+                            std::min(chunk->backend_pages, mtp_pages - chunk->first_page);
+                        backend->import_page_prefix(chunk->first_page, bcount, chunk->backend_pages,
+                                                     chunk->backend[rank], ctx.stream);
+                    }
+                };
+                restore(sequence.kv->text, sequence.kv->backend, device, 0);
+                for (auto& peer : peers) {
+                    restore(*sequence.kv->text_peers[peer->rank - 1],
+                            sequence.kv->backend_peers[peer->rank - 1], peer->device, peer->rank);
+                }
+            }
+            sequence.prefix_checkpoints = {suspended.checkpoint};
+            sequence.text_kv_valid      = base;
+            sequence.mtp_kv_valid       = mtp_base;
+            restore_prefix_checkpoint(sequence, base, /*restore_linear_state=*/true);
+            sequence.ledger.resize(base);
         } else {
             throw std::logic_error("request plan has an invalid prefix reuse path");
         }
@@ -1009,6 +1062,122 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
 runtime::PrefillStepResult ProgramImplCore::advance_prefill_lane(std::uint32_t lane) {
     if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
     return advance_prefill(sequences[lane], requests[lane]);
+}
+
+bool ProgramImplCore::can_suspend_lane(std::uint32_t lane) const noexcept {
+    if (lane >= max_concurrency) { return false; }
+    const RequestControl& request = requests[lane];
+    if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) { return false; }
+    const auto& staged = *request.prefill;
+    // Nothing to park yet; the MTP bridge must have been consumed by a prior chunk.
+    if (staged.cursor <= staged.base) { return false; }
+    if (staged.mtp_bridge != MtpBridgeMode::None) { return false; }
+    // Scope guards of the design §8: RAM-KV windows, DFlash drafter context and PP2 are
+    // not suspension-aware in v1.
+    if (ram_kv.gpu_tokens != 0) { return false; }
+    if (speculative_backend == SpeculativeBackend::DFlash) { return false; }
+    if (pp != 1) { return false; }
+    // Vision lanes are suspendable at text-prefill chunk boundaries only. A fresh
+    // VisionPrefillSession resumes at the frontier and skips every use span that ends
+    // before it (prepare_chunk), so the only forbidden point is inside a span: a media
+    // item encoded across the suspension frontier would otherwise be re-encoded from a
+    // payload that was already released.
+    if (staged.vision_plan) {
+        for (const VisionUseSpan& use : staged.vision_plan->uses) {
+            if (use.begin < staged.cursor && staged.cursor < use.end) { return false; }
+        }
+    }
+    // Parked continuation bytes are charged against the lane's checkpoint share; an
+    // over-budget lane keeps prefilling undisturbed instead of being trimmed. The
+    // estimate covers the GDN/hidden image and every rank's exact KV page images.
+    const SequenceState& sequence = sequences[lane];
+    std::size_t parked = prefix_checkpoint_bytes();
+    if (sequence.kv) {
+        const auto pages          = prefix_page_count(staged.cursor);
+        const auto backend_pages  = sequence.kv->backend
+                                        ? prefix_page_count(sequence.mtp_kv_valid)
+                                        : 0U;
+        const auto estimate = [&](const PagedKVAllocation& text,
+                                  const std::optional<PagedKVAllocation>& backend) {
+            parked += text.snapshot_bytes(pages);
+            if (backend && backend_pages != 0) { parked += backend->snapshot_bytes(backend_pages); }
+        };
+        estimate(sequence.kv->text, sequence.kv->backend);
+        for (auto& peer : peers) {
+            if (sequence.kv->text_peers[peer->rank - 1]) {
+                estimate(*sequence.kv->text_peers[peer->rank - 1],
+                         sequence.kv->backend_peers[peer->rank - 1]);
+            }
+        }
+    }
+    return parked <= kPrefixCheckpointBudget / max_concurrency;
+}
+
+SuspendedPrefill ProgramImplCore::suspend_prefill_lane(std::uint32_t lane,
+                                                        PreparedPromptData& prompt_out) {
+    if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
+    if (!can_suspend_lane(lane)) {
+        throw std::logic_error("prefill lane is not suspendable at this boundary");
+    }
+    SequenceState& sequence  = sequences[lane];
+    RequestControl& request  = requests[lane];
+    auto& staged             = *request.prefill;
+    const std::uint32_t frontier = staged.cursor;
+    device.synchronize();
+    SuspendedPrefill record;
+    record.cursor                    = frontier;
+    record.base                      = staged.base;
+    record.mtp_valid                 = sequence.mtp_kv_valid;
+    record.initial_mtp_extent        = staged.initial_mtp_extent;
+    record.rope_delta                = sequence.rope_delta;
+    record.prepare_mtp               = staged.prepare_mtp;
+    record.capture_prefix_checkpoints = staged.capture_prefix_checkpoints;
+    // GDN slots of every rank plus rank 0's tail hidden at F: the exact recurrent state
+    // the suffix resumes from. Captured unconditionally, outside the reuse-gated schedule.
+    record.checkpoint = capture_prefix_checkpoint(sequence, frontier, sequence.tail_hidden);
+    record.host_bytes = record.checkpoint.image ? prefix_checkpoint_bytes() : 0;
+    // Exact KV pages [0, F) per rank in bounded host chunks. These images never enter
+    // prefix_history: they belong to the request, not to the lane's retained lineage.
+    const auto pages = prefix_page_count(frontier);
+    const auto mtp_pages =
+        speculative_backend == SpeculativeBackend::Mtp ? prefix_page_count(record.mtp_valid) : 0U;
+    constexpr std::uint32_t chunk_pages = 64; // 4096 tokens, bounded tail recopy on resume
+    record.chunks.reserve((pages + chunk_pages - 1) / chunk_pages);
+    for (std::uint32_t first = 0; first < pages; first += chunk_pages) {
+        const std::uint32_t count = std::min(chunk_pages, pages - first);
+        auto chunk                = std::make_shared<PrefixKVChunk>();
+        chunk->first_page         = first;
+        chunk->pages              = count;
+        chunk->backend_pages = first < mtp_pages ? std::min(count, mtp_pages - first) : 0;
+        const auto capture = [&](const PagedKVAllocation& text,
+                                  const std::optional<PagedKVAllocation>& backend,
+                                  DeviceContext& ctx, int rank) {
+            const ScopedDevice scope(ctx.device);
+            chunk->text[rank].resize(text.snapshot_bytes(count));
+            text.export_pages(first, count, chunk->text[rank], ctx.stream);
+            record.host_bytes += chunk->text[rank].size();
+            if (backend && chunk->backend_pages != 0) {
+                chunk->backend[rank].resize(backend->snapshot_bytes(chunk->backend_pages));
+                backend->export_pages(first, chunk->backend_pages, chunk->backend[rank], ctx.stream);
+                record.host_bytes += chunk->backend[rank].size();
+            }
+        };
+        capture(sequence.kv->text, sequence.kv->backend, device, 0);
+        for (auto& peer : peers) {
+            capture(*sequence.kv->text_peers[peer->rank - 1],
+                    sequence.kv->backend_peers[peer->rank - 1], peer->device, peer->rank);
+        }
+        record.chunks.push_back(std::move(chunk));
+    }
+    device.synchronize();
+    const auto ledger_tokens = std::min<std::size_t>(frontier, sequence.ledger.size());
+    record.ledger.assign(sequence.ledger.begin(), sequence.ledger.begin() + ledger_tokens);
+    record.prefix_identity = sequence.prefix_identity;
+    // The owned prompt travels with the request; the teardown below resets RequestControl.
+    prompt_out = std::move(staged.prompt);
+    clear_lane(sequence, request);
+    request.lifecycle = Lifecycle::Suspended;
+    return record;
 }
 
 void ProgramImplCore::resolve_prefill_lane(std::uint32_t lane, bool terminal) {
@@ -1373,12 +1542,6 @@ void ProgramImplCore::restore_prefix_checkpoint(SequenceState& sequence, std::ui
     sequence.tail_hidden_valid = true;
     sequence.deferred_prefix_state = restore_linear_state ? std::nullopt
                                                           : std::optional(frontier);
-}
-
-namespace {
-std::uint32_t prefix_page_count(std::uint32_t tokens) noexcept {
-    return tokens == 0 ? 0 : 1 + (tokens - 1) / kPagedKVPageSize;
-}
 }
 
 void ProgramImplCore::trim_prefix_history() {
@@ -2916,6 +3079,18 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             processed_prompt_tokens = result.processed_tokens;
             if (staged.vision) { staged.vision->release_encoded_media_payloads(); }
             staged.cursor += result.processed_tokens;
+            staged.last_tail_column = result.tail_column;
+            {
+                // Keep the chunk-boundary tail hidden in the lane so a suspension at this
+                // frontier can capture its checkpoint image once the chunk's transient
+                // hidden buffer is gone. tail_hidden_valid stays false until prefill
+                // completes; nothing reads the lane tail during the suffix chunks.
+                const Tensor tail = prefill_hidden.slice(
+                    1, static_cast<std::int32_t>(result.tail_column), 1);
+                CUDA_CHECK(cudaMemcpyAsync(sequence.tail_hidden.data, tail.data,
+                                           sequence.tail_hidden.bytes(), cudaMemcpyDeviceToDevice,
+                                           device.stream));
+            }
             sequence.text_kv_valid = staged.cursor;
             if (staged.prepare_mtp) { sequence.mtp_kv_valid = staged.cursor; }
             if (speculative_backend == SpeculativeBackend::DFlash) {

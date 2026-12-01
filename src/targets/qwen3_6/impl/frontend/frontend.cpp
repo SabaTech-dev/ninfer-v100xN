@@ -937,6 +937,10 @@ PreparedPromptData PreparedPromptAccess::take(PreparedPrompt&& prompt) {
     return std::move(*data);
 }
 
+void PreparedPromptAccess::restore(PreparedPrompt& prompt, PreparedPromptData&& data) {
+    prompt.data_ = std::make_unique<PreparedPromptData>(std::move(data));
+}
+
 const PreparedPromptData& FrontendTestAccess::inspect(const PreparedPrompt& prompt) {
     return PreparedPromptAccess::view(prompt);
 }

@@ -197,7 +197,9 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
 
 RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
                                                    const PreparedPromptData& prompt,
-                                                   const RequestBasePlan& base_plan) {
+                                                   const RequestBasePlan& base_plan,
+                                                   const std::shared_ptr<const SuspendedPrefill>&
+                                                       suspended) {
     if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
     const RequestControl& request = requests[lane];
     const SequenceState& sequence = sequences[lane];
@@ -276,20 +278,42 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
         }
     }
 
+    // A parked continuation of this same request participates as one more candidate source.
+    // A resident/rewrite/checkpoint/history hit with a strictly larger matching frontier
+    // still wins (loops above already set reuse_base to it); on a tie or when the suspended
+    // frontier is the longest, the exact continuation resumes the suffix.
+    if (suspended && suspended->cursor >= plan->reuse_base && suspended->cursor > 0) {
+        const bool ready = suspended->checkpoint.image &&
+                           suspended->checkpoint.frontier == suspended->cursor &&
+                           std::all_of(suspended->chunks.begin(), suspended->chunks.end(),
+                                       [](const auto& chunk) { return chunk != nullptr; }) &&
+                           (speculative_backend != SpeculativeBackend::Mtp ||
+                            suspended->mtp_valid >= suspended->cursor - 1);
+        if (ready) {
+            plan->reuse      = ReusePath::ResumePrefill;
+            plan->reuse_base = suspended->cursor;
+            plan->suspended  = suspended;
+        }
+    }
+
     if (speculative_backend == SpeculativeBackend::Mtp) {
         const bool append_ready =
             plan->reuse == ReusePath::AppendAtFrontier && sequence.tail_hidden_valid &&
             decoder->mtp_cache() != nullptr &&
             (plan->reuse_base == 0 || sequence.mtp_kv_valid >= plan->reuse_base - 1);
         const bool checkpoint_ready = (is_rewrite_checkpoint_restore(plan->reuse) ||
-                                       plan->reuse == ReusePath::RestorePrefixCheckpoint) &&
+                                       plan->reuse == ReusePath::RestorePrefixCheckpoint ||
+                                       plan->reuse == ReusePath::ResumePrefill) &&
                                       decoder->mtp_cache() != nullptr && plan->reuse_base != 0 &&
-                                      (plan->archived_prefix ? plan->archived_prefix->mtp_valid : sequence.mtp_kv_valid) >=
+                                      (plan->archived_prefix ? plan->archived_prefix->mtp_valid
+                                       : plan->suspended    ? plan->suspended->mtp_valid
+                                                            : sequence.mtp_kv_valid) >=
                                           plan->reuse_base - 1;
         if (plan->reuse != ReusePath::FullReset && !append_ready && !checkpoint_ready) {
             plan->reuse      = ReusePath::FullReset;
             plan->reuse_base = 0;
             plan->archived_prefix.reset();
+            plan->suspended.reset();
         }
     }
 
@@ -339,6 +363,11 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
             plan->mtp_bridge  = plan->reuse_base < plan->summary.prompt_tokens
                                     ? MtpBridgeMode::BeforeSuffix
                                     : MtpBridgeMode::AfterExactHit;
+        } else if (plan->reuse == ReusePath::ResumePrefill) {
+            // The MTP bridge was consumed before the first suffix chunk; suspension is
+            // forbidden at cursor == base, so the resumed suffix needs no new bridge.
+            plan->prepare_mtp = true;
+            plan->mtp_bridge  = MtpBridgeMode::None;
         }
     }
 

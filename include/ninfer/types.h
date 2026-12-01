@@ -163,6 +163,16 @@ struct EngineOptions {
     // Decode rounds between bounded prefill steps when both phases are runnable (1..64).
     // More rounds favor active streams at the cost of the prefilling request's TTFT.
     std::uint32_t prefill_decode_rounds = 1;
+    // Full preemption (startup-frozen): suspend the prefill owner at a chunk boundary when
+    // decode starves while the queue head waits, releasing its KV pages and transient lease
+    // until re-admission resumes the exact suffix. Off by default.
+    bool prefill_preemption                       = false;
+    std::uint32_t prefill_preemption_window_ms    = 5000; // sliding decode-rate window W
+    double prefill_preemption_min_decode_tps      = 4.0;  // starvation floor (tok/s)
+    std::uint32_t prefill_preemption_min_wait_ms  = 10000; // waiting-head age trigger
+    std::uint32_t prefill_preemption_min_chunks   = 4;     // residency K before eligibility
+    std::uint32_t prefill_preemption_cooldown_ms  = 30000; // global cooldown C
+    std::uint32_t prefill_preemption_max_per_request = 8;  // depth cap S per request
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // Complete-history SM70 TP2/TP4 long attention with coarser KV partitions and FP32 PV.
     // Numerically qualified, not output-bit-equivalent to the default profile.
@@ -190,6 +200,18 @@ struct EngineOptions {
     // Diagnostic callback on the executor thread after each decode round at max_concurrency.
     // The callback receives elapsed seconds and committed tokens. It must not reenter the Engine.
     std::function<void(double, std::uint32_t)> full_batch_decode_observer;
+    // Full preemption diagnostic callback on the executor thread at each suspension (resumed
+    // == false) and resume (resumed == true): engine request id, the chunk frontier the
+    // continuation was parked at or resumed from, parked host bytes, and the request's
+    // suspension index (1-based). It must not reenter the Engine.
+    std::function<void(std::uint64_t, bool, std::uint32_t, std::size_t, std::uint32_t)>
+        prefill_suspension_observer;
+    // Debug-only, 0 by default: when nonzero (and preemption is enabled), the executor
+    // suspends the prefill owner deterministically once it has completed exactly this many
+    // chunks since its latest (re)start, bypassing the starvation/wait/beneficiary policy.
+    // The scope guards and the per-request depth cap still apply. Test seam for the
+    // exactness oracles; never set in production.
+    std::uint32_t prefill_preemption_force_chunks = 0;
 };
 
 enum class SamplingMode : std::uint8_t {
@@ -471,6 +493,8 @@ struct GenerationTimings {
     double prefill_seconds     = 0.0;
     double decode_seconds      = 0.0;
     double total_seconds       = 0.0;
+    // Wall time the request spent suspended by full preemption; excluded from prefill_seconds.
+    double suspended_seconds   = 0.0;
 };
 
 struct SpeculativeStats {
@@ -490,6 +514,7 @@ enum class PrefixReusePath : std::uint8_t {
     RestoreTurnCheckpoint,
     RestoreResponseCheckpoint,
     RestorePrefixCheckpoint,
+    ResumePrefill,
 };
 
 struct GenerationResult {
@@ -503,6 +528,10 @@ struct GenerationResult {
     PrefixReusePath prefix_reuse_path  = PrefixReusePath::FullReset;
     GenerationTimings timings;
     SpeculativeStats speculative;
+    // Full preemption bookkeeping: how many times this request's prefill was suspended, and
+    // the Engine request id that request_suspended/request_resumed log events carry.
+    std::uint32_t prefill_suspensions = 0;
+    std::uint64_t engine_request_id   = 0;
 };
 
 struct ArenaMemorySummary {
@@ -593,6 +622,11 @@ struct RuntimeStats {
     std::uint32_t prefilling_requests   = 0;
     std::uint32_t decode_ready_requests = 0;
     std::uint32_t waiting_requests      = 0;
+    // Full preemption: requests currently parked with a suspended continuation, plus the
+    // cumulative suspension/resume counts.
+    std::uint32_t suspended_requests    = 0;
+    std::uint64_t prefill_suspensions   = 0;
+    std::uint64_t prefill_resumes       = 0;
 };
 
 struct LoadSummary {

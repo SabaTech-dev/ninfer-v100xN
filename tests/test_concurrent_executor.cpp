@@ -19,6 +19,7 @@
 #include "runtime/engine/concurrent_executor.h"
 
 #include "targets/qwen3_6/impl/frontend/test_access.h"
+#include <ninfer/targets/qwen3_6/runtime.h>
 
 #include <nlohmann/json.hpp>
 
@@ -212,6 +213,42 @@ public:
         return base;
     }
 
+    [[nodiscard]] ScriptedPlan plan_request_for_lane(
+        std::uint32_t lane, const q36::PreparedPrompt& prompt, const ScriptedPlan& base,
+        const q36::SuspendedPrefill& suspended) {
+        if (suspended.valid()) { resume_pending_ = true; }
+        return plan_request_for_lane(lane, prompt, base);
+    }
+
+    // Full preemption, scripted: the owner parks its remaining chunk count and owned prompt;
+    // the next start on a resume flag continues from the parked count instead of restarting.
+    bool preemptable = false;
+    std::uint32_t suspend_calls = 0;
+    std::uint32_t resume_calls  = 0;
+
+    [[nodiscard]] bool can_suspend_lane(std::uint32_t lane) const noexcept {
+        return preemptable && lane < max_concurrency_ &&
+               lanes_[lane].lifecycle == Lifecycle::Prefilling;
+    }
+
+    [[nodiscard]] q36::SuspendedPrefill suspend_prefill_lane(std::uint32_t lane,
+                                                             q36::PreparedPrompt& prompt_out) {
+        if (!can_suspend_lane(lane)) {
+            throw std::logic_error("scripted prefill lane is not suspendable");
+        }
+        Lane& state       = lanes_[lane];
+        parked_remaining_ = state.prefill_remaining;
+        parked_script_    = std::move(state.script);
+        state.prefill_remaining = 0;
+        state.lifecycle    = Lifecycle::Empty;
+        if (!parked_prompt_) { throw std::logic_error("scripted suspension has no owned prompt"); }
+        q36::PreparedPromptAccess::restore(prompt_out, std::move(*parked_prompt_));
+        parked_prompt_.reset();
+        ++suspend_calls;
+        trace_.push_back('S');
+        return q36::SuspendedPrefillTestAccess::make(parked_remaining_, 4096);
+    }
+
     [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const ScriptedPlan&) const noexcept {
         return lane < max_concurrency_ && lanes_[lane].lifecycle == Lifecycle::Empty;
     }
@@ -223,17 +260,36 @@ public:
 
     rt::PrefillStepResult start_prefill_lane(std::uint32_t lane, q36::PreparedPrompt&& prompt,
                                              ScriptedPlan&& plan, rt::TransientRegion) {
-        if (queued_.empty()) { throw std::logic_error("scripted program has no remaining script"); }
         Lane& state     = lanes_[lane];
-        state.script    = std::move(queued_.front());
-        queued_.pop_front();
+        const bool resume = resume_pending_;
+        resume_pending_   = false;
+        if (resume) {
+            // The parked continuation re-owns its original script; nothing new is consumed.
+            state.script = std::move(parked_script_);
+        } else {
+            if (queued_.empty()) { throw std::logic_error("scripted program has no remaining script"); }
+            state.script = std::move(queued_.front());
+            queued_.pop_front();
+        }
         if (state.script.start_gate.valid()) { state.script.start_gate.wait(); }
         state.lifecycle = Lifecycle::Prefilling;
         state.emitted   = 0;
-        state.prefill_remaining = prompt.summary().prompt_tokens;
+        const std::uint32_t prompt_tokens = prompt.summary().prompt_tokens;
+        std::unique_ptr<q36::PreparedPromptData> owned;
+        if (preemptable) {
+            owned = std::make_unique<q36::PreparedPromptData>(
+                q36::PreparedPromptAccess::take(std::move(prompt)));
+        }
+        state.prefill_remaining = resume ? parked_remaining_ : prompt_tokens;
         state.begin = rt::BeginSummary{.prompt_tokens = plan.summary().prompt_tokens,
                                       .reused_prompt_tokens = 0,
                                       .prefix_reuse_path = ninfer::PrefixReusePath::FullReset};
+        if (resume) {
+            state.begin.prefix_reuse_path = ninfer::PrefixReusePath::ResumePrefill;
+            ++resume_calls;
+            trace_.push_back('R');
+        }
+        if (owned) { parked_prompt_ = std::move(owned); }
         return advance_prefill_lane(lane);
     }
 
@@ -384,12 +440,17 @@ private:
     std::vector<TokenId> batch_;
     std::size_t maximum_batch_rows_ = 0;
     std::string trace_;
+    bool resume_pending_                     = false;
+    std::uint32_t parked_remaining_          = 0;
+    GenerationScript parked_script_;
+    std::unique_ptr<q36::PreparedPromptData> parked_prompt_;
 };
 
 struct ScriptedPackage {
-    using Program         = ScriptedProgram;
-    using RequestBasePlan = ScriptedPlan;
-    using RequestPlan     = ScriptedPlan;
+    using Program           = ScriptedProgram;
+    using RequestBasePlan   = ScriptedPlan;
+    using RequestPlan       = ScriptedPlan;
+    using SuspendedPrefill  = q36::SuspendedPrefill;
 };
 
 struct ScriptedRequestMemory {
@@ -747,6 +808,139 @@ void test_prefill_decode_rounds(const q36::Frontend& frontend,
     expect(instance.program->all_lanes_idle(), "interleaving left a lane active");
 }
 
+// ---------------------------------------------------------------------------------------------
+// Full preemption on the scripted program: the owner parks at a chunk boundary, the waiter it
+// yielded to takes the prefill-owner slot and completes first, and the parked request resumes
+// from its remaining chunk count with the bookkeeping the public surface promises.
+// ---------------------------------------------------------------------------------------------
+
+struct SuspensionEvent {
+    std::uint64_t id;
+    bool resumed;
+    std::uint32_t frontier;
+    std::size_t parked;
+    std::uint32_t index;
+};
+
+void test_prefill_preemption_forced_yield(const q36::Frontend& frontend,
+                                          const ninfer::DeviceContext& device) {
+    ScriptedInstance instance{.loaded = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                             .program = std::make_unique<ScriptedProgram>(1),
+                             .request_memory = {}, .kv_capacity_resolution = {}};
+    instance.program->preemptable = true;
+    instance.program->push_script(GenerationScript{.tokens = {0, 0, 0, 0}});
+    instance.program->push_script(GenerationScript{.tokens = {0, 0}});
+    auto options                             = executor_options(1);
+    options.prefill_preemption               = true;
+    options.prefill_preemption_min_chunks    = 1;
+    options.prefill_preemption_cooldown_ms   = 1;
+    options.prefill_preemption_max_per_request = 1;
+    options.prefill_preemption_force_chunks  = 2;
+    std::vector<SuspensionEvent> events;
+    options.prefill_suspension_observer      = [&](std::uint64_t id, bool resumed,
+                                                   std::uint32_t frontier, std::size_t parked,
+                                                   std::uint32_t index) {
+        events.push_back(SuspensionEvent{id, resumed, frontier, parked, index});
+    };
+    Executor executor(instance, options, device);
+    auto owner  = submit_request(executor, frontend, 4, 5);
+    auto waiter = submit_request(executor, frontend, 2);
+    const auto owner_result  = owner.wait(nullptr, ninfer::CancellationView{});
+    const auto waiter_result = waiter.wait(nullptr, ninfer::CancellationView{});
+    expect(owner_result.content == "xxxx" && waiter_result.content == "xx",
+           "preemption changed either request's output");
+    expect(owner_result.prefill_suspensions == 1 &&
+               owner_result.prefix_reuse_path == ninfer::PrefixReusePath::ResumePrefill,
+           "the parked request did not report exactly one suspension and the resume path");
+    expect(owner_result.timings.suspended_seconds >= 0.0 && owner_result.engine_request_id != 0,
+           "suspension timing or engine request id was not surfaced");
+    expect(waiter_result.prefill_suspensions == 0 &&
+               waiter_result.prefix_reuse_path == ninfer::PrefixReusePath::FullReset,
+           "the beneficiary was itself suspended or resumed");
+    expect(instance.program->suspend_calls == 1 && instance.program->resume_calls == 1,
+           "the scripted program saw the wrong number of suspensions or resumes");
+    // Two owner chunks, the suspension, the waiter's prefill and decode round, then the
+    // resume with the three remaining chunks and the owner's three decode rounds.
+    expect(instance.program->trace() == "PPSPDRPPPDDD",
+           "preemption did not yield the owner slot to the waiter before resuming: trace=" +
+               instance.program->trace());
+    expect(events.size() == 2 && !events[0].resumed && events[1].resumed &&
+               events[0].id == events[1].id && events[0].id == owner_result.engine_request_id &&
+               events[0].index == 1 && events[1].index == 1,
+           "the suspension observer events were not emitted per suspension and resume: count=" +
+               std::to_string(events.size()));
+    expect(events.size() == 2 && events[0].frontier == 3 && events[1].frontier == 3 &&
+               events[0].parked == 4096,
+           "the suspension events carried the wrong frontier or parked bytes: frontier=" +
+               (events.empty() ? std::string("-") : std::to_string(events[0].frontier)) +
+               " parked=" + (events.empty() ? std::string("-") : std::to_string(events[0].parked)));
+    const auto stats = executor.runtime_stats();
+    expect(stats.prefill_suspensions == 1 && stats.prefill_resumes == 1 &&
+               stats.suspended_requests == 0 && instance.program->all_lanes_idle(),
+           "runtime stats or lane state did not settle after the resume");
+}
+
+void test_prefill_preemption_disabled_never_fires(const q36::Frontend& frontend,
+                                                  const ninfer::DeviceContext& device) {
+    ScriptedInstance instance{.loaded = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                             .program = std::make_unique<ScriptedProgram>(1),
+                             .request_memory = {}, .kv_capacity_resolution = {}};
+    instance.program->preemptable = true;
+    instance.program->push_script(GenerationScript{.tokens = {0, 0, 0, 0}});
+    auto options                            = executor_options(1);
+    options.prefill_preemption_force_chunks = 1; // the seam alone must never arm the policy
+    Executor executor(instance, options, device);
+    const auto result = submit_request(executor, frontend, 4, 5).wait(nullptr, ninfer::CancellationView{});
+    expect(result.content == "xxxx" && result.prefill_suspensions == 0 &&
+               instance.program->suspend_calls == 0 && instance.program->trace() == "PPPPPDDD",
+           "preemption fired while the option was off: trace=" + instance.program->trace());
+}
+
+void test_prefill_preemption_policy_yield(const q36::Frontend& frontend,
+                                          const ninfer::DeviceContext& device) {
+    // No force seam: the real policy (decode starvation window, waiting-head age, beneficiary
+    // fit) suspends a long owner once a small waiter has queued behind it. Windows are 1 ms so
+    // the trigger is reached while the 20000-chunk prefill is still running.
+    ScriptedInstance instance{.loaded = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                             .program = std::make_unique<ScriptedProgram>(1),
+                             .request_memory = {}, .kv_capacity_resolution = {}};
+    instance.program->preemptable = true;
+    instance.program->push_script(GenerationScript{.tokens = {0, 0, 0, 0}});
+    instance.program->push_script(GenerationScript{.tokens = {0, 0}});
+    auto options                              = executor_options(1);
+    options.prefill_preemption                = true;
+    options.prefill_preemption_window_ms      = 1;
+    options.prefill_preemption_min_wait_ms    = 1;
+    options.prefill_preemption_min_chunks     = 1;
+    options.prefill_preemption_cooldown_ms    = 1;
+    options.prefill_preemption_max_per_request = 1;
+    Executor executor(instance, options, device);
+    auto owner  = submit_request(executor, frontend, 4, 20000);
+    auto waiter = submit_request(executor, frontend, 2);
+    const auto owner_result  = owner.wait(nullptr, ninfer::CancellationView{});
+    const auto waiter_result = waiter.wait(nullptr, ninfer::CancellationView{});
+    expect(owner_result.content == "xxxx" && waiter_result.content == "xx",
+           "policy-driven preemption changed an output");
+    expect(instance.program->suspend_calls == 1 && instance.program->resume_calls == 1 &&
+               owner_result.prefill_suspensions == 1,
+           "the policy did not suspend the starving owner exactly once: suspensions=" +
+               std::to_string(instance.program->suspend_calls) + " resumes=" +
+               std::to_string(instance.program->resume_calls));
+    const auto trace = instance.program->trace();
+    const auto suspend_at = trace.find('S');
+    const auto resume_at  = trace.find('R');
+    expect(suspend_at != std::string::npos && resume_at != std::string::npos && suspend_at < resume_at,
+           "the policy trace lacks an ordered suspension and resume: tail=" +
+               trace.substr(trace.size() > 60 ? trace.size() - 60 : 0));
+    // The waiter's single prefill chunk and its decode round both precede the owner's resume.
+    const auto waiter_prefill = trace.find('P', suspend_at + 1);
+    const auto waiter_decode  = trace.find('D', waiter_prefill);
+    expect(waiter_prefill < resume_at && waiter_decode < resume_at,
+           "the waiter did not complete ahead of the resumed owner");
+    expect(executor.runtime_stats().suspended_requests == 0 && instance.program->all_lanes_idle(),
+           "the policy path left a request parked or a lane active");
+}
+
 void test_host_preparation_failure_releases_capacity(const q36::Frontend& frontend,
                                                      const ninfer::DeviceContext& device) {
     ScriptedInstance instance{.loaded = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
@@ -798,6 +992,9 @@ int main() {
     test_prefill_decode_rounds(frontend, device, 1, 64);
     test_prefill_decode_rounds(frontend, device, 4, 64);
     test_prefill_decode_rounds(frontend, device, 4, 3);
+    test_prefill_preemption_forced_yield(frontend, device);
+    test_prefill_preemption_disabled_never_fires(frontend, device);
+    test_prefill_preemption_policy_yield(frontend, device);
     test_host_preparation_failure_releases_capacity(frontend, device);
     return failures == 0 ? 0 : 1;
 }

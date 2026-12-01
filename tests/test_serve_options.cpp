@@ -75,6 +75,50 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "out-of-range decode burst was accepted");
     }
+    // Full preemption is explicit and off by default; its tunables carry the decided defaults
+    // and reject non-positive values only when the feature is armed.
+    failures += check(!defaults.prefill_preemption && defaults.prefill_preemption_window_ms == 5000 &&
+                          defaults.prefill_preemption_min_decode_tps == 4.0 &&
+                          defaults.prefill_preemption_min_wait_ms == 10000 &&
+                          defaults.prefill_preemption_min_chunks == 4 &&
+                          defaults.prefill_preemption_cooldown_ms == 30000 &&
+                          defaults.prefill_preemption_max_per_request == 8,
+                      "preemption must be off by default with the documented tunables");
+    const ServeOptions armed = parse({"ninfer-serve", "model.ninfer", "--prefill-preemption",
+                                      "--prefill-decode-rounds", "8",
+                                      "--prefill-preemption-window-ms", "250",
+                                      "--prefill-preemption-min-decode-tps", "0.5",
+                                      "--prefill-preemption-min-wait-ms", "20",
+                                      "--prefill-preemption-min-chunks", "2",
+                                      "--prefill-preemption-cooldown-ms", "50",
+                                      "--prefill-preemption-max-per-request", "3"});
+    failures += check(armed.prefill_preemption && armed.prefill_decode_rounds == 8 &&
+                          armed.prefill_preemption_window_ms == 250 &&
+                          armed.prefill_preemption_min_decode_tps == 0.5 &&
+                          armed.prefill_preemption_min_wait_ms == 20 &&
+                          armed.prefill_preemption_min_chunks == 2 &&
+                          armed.prefill_preemption_cooldown_ms == 50 &&
+                          armed.prefill_preemption_max_per_request == 3,
+                      "preemption tunables were lost or altered");
+    for (const std::vector<const char*>& invalid :
+         {std::vector<const char*>{"--prefill-preemption-window-ms", "0"},
+          std::vector<const char*>{"--prefill-preemption-min-decode-tps", "0"},
+          std::vector<const char*>{"--prefill-preemption-min-chunks", "0"},
+          std::vector<const char*>{"--prefill-preemption-cooldown-ms", "0"},
+          std::vector<const char*>{"--prefill-preemption-max-per-request", "0"}}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--prefill-preemption", invalid[0],
+                         invalid[1]});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "non-positive preemption bound was accepted");
+    }
+    bool rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--prefill-preemption",
+                     "--prefill-preemption-min-decode-tps", "abc"});
+    } catch (const std::invalid_argument&) { rejected = true; }
+    failures += check(rejected, "non-numeric preemption decode floor was accepted");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--volta-long-attention"}).volta_long_attention &&
                           !defaults.volta_long_attention,
                       "server Volta long attention must be explicit and disabled by default");
@@ -265,6 +309,9 @@ int main() {
               "serve help omits --no-prefix-reuse");
     failures += check(serve_usage_text("ninfer-serve").find("--prefill-decode-rounds") !=
                           std::string::npos, "serve help omits decode burst control");
+    failures += check(serve_usage_text("ninfer-serve").find("--prefill-preemption") !=
+                          std::string::npos,
+                      "serve help omits full preemption");
     failures +=
         check(serve_usage_text("ninfer-serve").find("--preserve-thinking") != std::string::npos,
               "serve help omits --preserve-thinking");

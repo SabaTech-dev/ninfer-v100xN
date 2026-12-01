@@ -2,6 +2,7 @@
 #include "product/speculative_options.h"
 
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -65,6 +66,17 @@ double parse_ratio(const char* text, const char* label) {
     return value;
 }
 
+// Any finite value strictly above zero (rates such as the preemption decode floor).
+double parse_positive_double(const char* text, const char* label) {
+    errno              = 0;
+    char* end          = nullptr;
+    const double value = std::strtod(text, &end);
+    if (errno == ERANGE || end == text || *end != '\0' || !(value > 0.0) || !std::isfinite(value)) {
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
+    }
+    return value;
+}
+
 KvCacheStorage parse_kv_dtype(const char* text) {
     const std::string value(text);
     if (value == "bf16") { return KvCacheStorage::BFloat16; }
@@ -114,7 +126,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
            "[--rope native|yarn] [--yarn-factor F] [--yarn-origin O] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
-           "[--prefill-chunk N] [--prefill-decode-rounds N] "
+           "[--prefill-chunk N] [--prefill-decode-rounds N] [--prefill-preemption] "
            "[--log-stats-interval-ms N] [--device N] [--tp 1|2|4] "
            "[--devices N,...] [--storage-device N] "
            "[--max-request-mib N] [--media-cache-mib N] [--media-live-mib N] "
@@ -131,6 +143,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
            "       serves OpenAI Responses/Chat Completions and Anthropic Messages endpoints\n"
            "       --prefill-decode-rounds N: experimental decode rounds between prefill steps (1..64, default 1); larger values delay the new request's first token\n"
+           "       --prefill-preemption: experimental full preemption. Suspends the prefill owner at a chunk boundary when decode starves while the queue head waits, releasing its KV pages until re-admission resumes the exact suffix (bit-identical outputs). Tunables: --prefill-preemption-window-ms N (5000), --prefill-preemption-min-decode-tps F (4.0), --prefill-preemption-min-wait-ms N (10000), --prefill-preemption-min-chunks N (4), --prefill-preemption-cooldown-ms N (30000), --prefill-preemption-max-per-request N (8). Vision lanes are suspendable at text-prefill chunk boundaries only.\n"
            "       --volta-long-attention: experimental complete-history SM70 TP2/TP4 INT8 attention (1..8 requests); floating-point output may differ\n"
            "       --volta-fast-decode: experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8; output may differ. With --lm-head-draft, TP1 uses the first 65536 artifact proposal rows.\n"
            "       --esp-vectors FILE [--esp-strength F]: experimental QUASAR v3 TP2/TP4 Text residual projection (default off, strength 0.25 with FILE; range (0,1]).\n"
@@ -295,6 +308,32 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--prefill-decode-rounds") {
             options.prefill_decode_rounds = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--prefill-decode-rounds"), "prefill-decode-rounds"));
+        } else if (arg == "--prefill-preemption") {
+            options.prefill_preemption = true;
+        } else if (arg == "--prefill-preemption-window-ms") {
+            options.prefill_preemption_window_ms = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--prefill-preemption-window-ms"),
+                                      "prefill-preemption-window-ms"));
+        } else if (arg == "--prefill-preemption-min-decode-tps") {
+            options.prefill_preemption_min_decode_tps = parse_positive_double(
+                require_value("--prefill-preemption-min-decode-tps"),
+                "prefill-preemption-min-decode-tps");
+        } else if (arg == "--prefill-preemption-min-wait-ms") {
+            options.prefill_preemption_min_wait_ms = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--prefill-preemption-min-wait-ms"),
+                                      "prefill-preemption-min-wait-ms"));
+        } else if (arg == "--prefill-preemption-min-chunks") {
+            options.prefill_preemption_min_chunks = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--prefill-preemption-min-chunks"),
+                                      "prefill-preemption-min-chunks"));
+        } else if (arg == "--prefill-preemption-cooldown-ms") {
+            options.prefill_preemption_cooldown_ms = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--prefill-preemption-cooldown-ms"),
+                                      "prefill-preemption-cooldown-ms"));
+        } else if (arg == "--prefill-preemption-max-per-request") {
+            options.prefill_preemption_max_per_request = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--prefill-preemption-max-per-request"),
+                                      "prefill-preemption-max-per-request"));
         } else if (arg == "--log-stats-interval-ms") {
             options.log_stats_interval_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--log-stats-interval-ms"), "log-stats-interval-ms"));
@@ -498,6 +537,23 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.prefill_decode_rounds == 0 || options.prefill_decode_rounds > 64) {
         throw std::invalid_argument("--prefill-decode-rounds must be between 1 and 64");
+    }
+    if (options.prefill_preemption) {
+        if (options.prefill_preemption_window_ms == 0 ||
+            options.prefill_preemption_min_wait_ms == 0 ||
+            options.prefill_preemption_cooldown_ms == 0) {
+            throw std::invalid_argument(
+                "--prefill-preemption window, wait and cooldown must be positive");
+        }
+        if (!(options.prefill_preemption_min_decode_tps > 0.0)) {
+            throw std::invalid_argument("--prefill-preemption-min-decode-tps must be positive");
+        }
+        if (options.prefill_preemption_min_chunks == 0 ||
+            options.prefill_preemption_max_per_request == 0) {
+            throw std::invalid_argument(
+                "--prefill-preemption-min-chunks and --prefill-preemption-max-per-request "
+                "must be at least 1");
+        }
     }
     product::validate_speculative_cli_options(options.speculative);
     if (options.esp_strength && options.esp_vectors_path.empty()) {

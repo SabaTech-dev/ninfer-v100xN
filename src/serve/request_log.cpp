@@ -115,6 +115,8 @@ const char* prefix_reuse_path_name(ninfer::PrefixReusePath path) {
         return "restore_response_checkpoint";
     case ninfer::PrefixReusePath::RestorePrefixCheckpoint:
         return "restore_prefix_checkpoint";
+    case ninfer::PrefixReusePath::ResumePrefill:
+        return "resume_prefill";
     }
     return "unknown";
 }
@@ -399,6 +401,20 @@ std::string format_request_done(const RequestLogContext& context,
         << " decode=" << rate(decode_tokens, metrics.decode_seconds)
         << " wall=" << seconds_str(metrics.total_seconds)
         << " speculative=" << speculative_str(metrics);
+    if (outcome.metrics.prefill_suspensions != 0) {
+        out << " suspended=" << outcome.metrics.prefill_suspensions << "x/"
+            << seconds_str(metrics.suspended_seconds);
+    }
+    return out.str();
+}
+
+std::string format_suspension(std::uint64_t engine_request_id, bool resumed,
+                              std::uint32_t frontier_tokens, std::size_t parked_bytes,
+                              std::uint32_t suspension_index) {
+    std::ostringstream out;
+    out << "[engine req " << engine_request_id << "] " << (resumed ? "resumed" : "suspended")
+        << " #" << suspension_index << " frontier=" << frontier_tokens
+        << " parked=" << parked_bytes << "B";
     return out.str();
 }
 
@@ -423,7 +439,8 @@ std::string format_throughput(const ThroughputReport& report) {
         << "tok/s running=" << report.scheduler.running_requests
         << " prefilling=" << report.scheduler.prefilling_requests
         << " decode_ready=" << report.scheduler.decode_ready_requests
-        << " waiting=" << report.scheduler.waiting_requests << " avg_decode_batch=";
+        << " waiting=" << report.scheduler.waiting_requests
+        << " suspended=" << report.scheduler.suspended_requests << " avg_decode_batch=";
     if (report.decode_rounds == 0) {
         out << "n/a";
     } else {
@@ -501,6 +518,7 @@ std::string format_server_start_json(
           {"pending_timeout_ms", options.pending_timeout_ms},
           {"prefill_chunk", options.prefill_chunk},
           {"prefill_decode_rounds", options.prefill_decode_rounds},
+          {"prefill_preemption", options.prefill_preemption},
           {"log_stats_interval_ms", options.log_stats_interval_ms},
           {"kv_cache", kv_cache_name(options.kv_cache)},
           {"vision", options.enable_vision || !options.vision_api_base_url.empty()},
@@ -590,8 +608,25 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
     record["timings_seconds"] = Json{
         {"prepare", outcome.metrics.prepare_seconds}, {"ttft", outcome.metrics.ttft_seconds},
         {"vision", outcome.metrics.vision_seconds},   {"prefill", outcome.metrics.prefill_seconds},
-        {"decode", outcome.metrics.decode_seconds},   {"total", outcome.metrics.total_seconds}};
+        {"decode", outcome.metrics.decode_seconds},   {"total", outcome.metrics.total_seconds},
+        {"suspended", outcome.metrics.suspended_seconds}};
     record["speculative"] = speculative_json(outcome.metrics);
+    // Full preemption: correlates with request_suspended / request_resumed records.
+    record["engine_request_id"] = outcome.metrics.engine_request_id;
+    record["suspended"]         = Json{{"count", outcome.metrics.prefill_suspensions}};
+    return record.dump();
+}
+
+std::string format_suspension_json(const std::string& server_instance_id,
+                                   std::uint64_t timestamp_unix_ms, std::uint64_t engine_request_id,
+                                   bool resumed, std::uint32_t frontier_tokens,
+                                   std::size_t parked_bytes, std::uint32_t suspension_index) {
+    Json record = event_base(server_instance_id, timestamp_unix_ms,
+                             resumed ? "request_resumed" : "request_suspended");
+    record["engine_request_id"] = engine_request_id;
+    record["suspension"]        = Json{{"index", suspension_index},
+                                       {"frontier_tokens", frontier_tokens},
+                                       {"parked_bytes", parked_bytes}};
     return record.dump();
 }
 
@@ -623,6 +658,7 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
     record["interval_seconds"] = report.interval_seconds;
     record["speculative"] = Json{{"drafted_tokens", report.speculative_drafted_tokens},
                                   {"accepted_tokens", report.speculative_accepted_tokens}};
+    record["prefill_suspensions"] = report.prefill_suspensions;
     record["tokens"]           = Json{{"computed_prefill", report.computed_prefill_tokens},
                                       {"committed_decode", report.committed_decode_tokens}};
     record["throughput_tokens_per_second"] =
@@ -630,7 +666,8 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
     record["scheduler"]    = Json{{"running", report.scheduler.running_requests},
                                   {"prefilling", report.scheduler.prefilling_requests},
                                   {"decode_ready", report.scheduler.decode_ready_requests},
-                                  {"waiting", report.scheduler.waiting_requests}};
+                                  {"waiting", report.scheduler.waiting_requests},
+                                  {"suspended", report.scheduler.suspended_requests}};
     record["decode_batch"] = Json{{"rounds", report.decode_rounds},
                                   {"row_rounds", report.decode_row_rounds},
                                   {"average_size", std::move(average_batch)}};
@@ -716,6 +753,14 @@ void JsonlRequestLog::write_request_error(const RequestLogContext& context,
 void JsonlRequestLog::write_throughput(const ThroughputReport& report) {
     if (!enabled()) { return; }
     append(format_throughput_json(server_instance_id_, unix_time_ms(), report));
+}
+
+void JsonlRequestLog::write_suspension(std::uint64_t engine_request_id, bool resumed,
+                                       std::uint32_t frontier_tokens, std::size_t parked_bytes,
+                                       std::uint32_t suspension_index) {
+    if (!enabled()) { return; }
+    append(format_suspension_json(server_instance_id_, unix_time_ms(), engine_request_id, resumed,
+                                  frontier_tokens, parked_bytes, suspension_index));
 }
 
 void JsonlRequestLog::append(std::string record) {

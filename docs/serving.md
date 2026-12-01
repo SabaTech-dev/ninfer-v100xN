@@ -698,6 +698,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000`, or `600000` for concurrent RAM-KV |
 | `--prefill-chunk N` | text-prefill chunk | `1024` |
 | `--prefill-decode-rounds N` | experimental decode rounds between prefill steps while both phases are runnable; `1..64`; larger values favor existing streams and delay the prefilling request's first token | `1` |
+| `--prefill-preemption` | experimental full preemption. Suspends the prefill owner at a chunk boundary when decode starves while the queue head waits and at least one waiting request fits once the owner's pages return to the pool; the exact suffix resumes on re-admission (bit-identical outputs). Tunables: `--prefill-preemption-window-ms N`, `--prefill-preemption-min-decode-tps F`, `--prefill-preemption-min-wait-ms N`, `--prefill-preemption-min-chunks N`, `--prefill-preemption-cooldown-ms N`, `--prefill-preemption-max-per-request N`. Vision lanes suspend at text-prefill chunk boundaries only | off, `5000`, `4.0`, `10000`, `4`, `30000`, `8` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--device N` | CUDA device index | `0` |
 | `--tp 1\|2` | tensor-parallel width; `2` splits the model across two GPUs | `1` |
@@ -781,16 +782,18 @@ they do not infer request behavior from process-global counter deltas.
 | `server_start` | target/weights identity and artifact, resolved Engine including tensor-parallel width `tp` and the resolved per-rank `devices` list, registered thinking/non-thinking sampler defaults plus process overrides, thinking-history defaults, weights/sequence/workspace/request-transient arenas, KV sizing ledger, CUDA Graph observed/allowance bytes, CUDA/GPU environment, and redacted argv |
 | `request_start` | protocol, resolved sampler and seed, thinking modes, Responses semantic-change flag, output budget, stream/message/tool shape |
 | `request_rejected` | parsed request shape, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
-| `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, unrounded phase seconds, and complete speculative-decoding counters |
+| `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, unrounded phase seconds, complete speculative-decoding counters, and full-preemption bookkeeping (`suspended.count`, `timings_seconds.suspended`, and `engine_request_id`) |
 | `request_error` | the resolved request configuration and generation error message |
-| `throughput` | interval token deltas and rates, drafted/accepted draft deltas, scheduler occupancy, and decode-round batch statistics |
+| `request_suspended` / `request_resumed` | full-preemption events on the executor thread: `engine_request_id` (matches `request_done`), suspension `index`, chunk `frontier_tokens`, and `parked_bytes` of the host continuation |
+| `throughput` | interval token deltas and rates, drafted/accepted draft deltas, interval `prefill_suspensions`, scheduler occupancy including `suspended`, and decode-round batch statistics |
 
 At `--tp 2` every other `engine` and `memory` field in `server_start` is the primary rank's; `tp`
 and `devices` are what identify the record as a dual-device run and name the second GPU. Per-device
 memory rows remain a console load-summary table rather than structured-log fields.
 
-`request_done.timings_seconds` contains `prepare`, `ttft`, `vision`, `prefill`, `decode`, and `total`
-as full-precision JSON numbers. Its `speculative` object contains `backend`, `draft_window`, `rounds`,
+`request_done.timings_seconds` contains `prepare`, `ttft`, `vision`, `prefill`, `decode`, `total`,
+and `suspended` (wall time parked by full preemption, excluded from `prefill`) as full-precision JSON
+numbers. Its `speculative` object contains `backend`, `draft_window`, `rounds`,
 `drafted_tokens`, `accepted_tokens`, `fallback_steps`, and `accepted_per_position`. Rates can be
 derived downstream from raw token counts and seconds instead of rounded stderr strings.
 `throughput.speculative` contains interval `drafted_tokens` and `accepted_tokens` deltas for
@@ -843,6 +846,22 @@ compact decode rounds between bounded prefill steps. The default `1` retains alt
 larger values favor existing streams and increase the prefilling request's TTFT. Each round
 still includes every decode-ready lane and processes completion/cancellation at its boundary.
 With one active request, or when only one phase is runnable, this option has no effect.
+
+`--prefill-preemption` (experimental, off by default) complements the interleave when a long
+prefill starves decode while other requests wait. At a chunk boundary the executor may park the
+prefill owner: it exports the owner's exact KV pages and GDN/hidden checkpoint to host memory,
+releases its KV entitlement and transient lease, and requeues the request behind the requests
+already waiting (the verified beneficiary becomes the next head) without extending its deadline.
+Re-admission imports the parked pages and checkpoint and resumes
+the suffix from the same chunk frontier, so outputs are bit-identical to an uninterrupted run.
+Suspension requires all of: decode below `--prefill-preemption-min-decode-tps` over the
+`--prefill-preemption-window-ms` window, a queue head older than
+`--prefill-preemption-min-wait-ms`, at least `--prefill-preemption-min-chunks` chunks of residency
+since the owner's latest (re)start, `--prefill-preemption-cooldown-ms` since the last suspension,
+fewer than `--prefill-preemption-max-per-request` prior suspensions, and a waiting request whose
+admission fits once the owner's resources are released. Vision lanes suspend at text-prefill chunk
+boundaries only, never inside a media use span. A parked continuation is charged against the
+lane's 2 GiB checkpoint share; an over-budget owner keeps prefilling undisturbed.
 
 Input memory is bounded by the outstanding-request count and the per-request
 `--max-request-mib` limit. Media requests additionally share one preparation permit, so a waiting

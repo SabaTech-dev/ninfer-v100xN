@@ -255,8 +255,10 @@ private:
 
 } // namespace
 
-GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress)
-    : options_(std::move(options)), vision_endpoint_(external_vision_endpoint(options_)) {
+GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress,
+                                       PrefillSuspensionObserver suspension_observer)
+    : options_(std::move(options)), vision_endpoint_(external_vision_endpoint(options_)),
+      prefill_suspension_observer_(std::move(suspension_observer)) {
     ninfer::EngineOptions engine_options;
     engine_options.artifact_path            = options_.artifact_path;
     engine_options.device                   = options_.device;
@@ -275,6 +277,15 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
     engine_options.prefill_chunk            = options_.prefill_chunk;
     engine_options.prefill_decode_rounds    = options_.prefill_decode_rounds;
+    engine_options.prefill_preemption       = options_.prefill_preemption;
+    engine_options.prefill_preemption_window_ms = options_.prefill_preemption_window_ms;
+    engine_options.prefill_preemption_min_decode_tps =
+        options_.prefill_preemption_min_decode_tps;
+    engine_options.prefill_preemption_min_wait_ms = options_.prefill_preemption_min_wait_ms;
+    engine_options.prefill_preemption_min_chunks  = options_.prefill_preemption_min_chunks;
+    engine_options.prefill_preemption_cooldown_ms = options_.prefill_preemption_cooldown_ms;
+    engine_options.prefill_preemption_max_per_request =
+        options_.prefill_preemption_max_per_request;
     engine_options.kv_cache                 = options_.kv_cache;
     engine_options.ram_kv                   = options_.ram_kv;
     engine_options.prefix_cache_tokens      = options_.prefix_cache_tokens;
@@ -297,6 +308,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.vision_device = options_.vision_device;
     engine_options.vision_max_tokens        = options_.vision_max_tokens;
     engine_options.use_cuda_graph           = options_.use_cuda_graph;
+    engine_options.prefill_suspension_observer = prefill_suspension_observer_;
     engine_options.speculative              = options_.speculative;
     engine_options.media_cache_bytes        = options_.media_cache_bytes;
     engine_options.media_live_bytes         = options_.media_live_bytes;
@@ -565,6 +577,9 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         std::max(0.0, result.timings.total_seconds - result.timings.prepare_seconds);
     outcome.metrics.prefix_cache_hit_tokens     = result.reused_prompt_tokens;
     outcome.metrics.prefix_reuse_path           = result.prefix_reuse_path;
+    outcome.metrics.suspended_seconds           = result.timings.suspended_seconds;
+    outcome.metrics.prefill_suspensions         = result.prefill_suspensions;
+    outcome.metrics.engine_request_id           = result.engine_request_id;
     outcome.metrics.speculative_backend         = result.speculative.backend;
     outcome.metrics.speculative_draft_window    = result.speculative.draft_window;
     outcome.metrics.speculative_rounds          = result.speculative.rounds;

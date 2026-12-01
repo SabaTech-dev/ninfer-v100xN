@@ -38,6 +38,14 @@ struct ServeOptions {
     std::uint32_t pending_timeout_ms       = 30000;
     std::uint32_t prefill_chunk            = 1024;
     std::uint32_t prefill_decode_rounds    = 1;
+    // Full preemption (startup-frozen, off by default): see EngineOptions for semantics.
+    bool prefill_preemption                          = false;
+    std::uint32_t prefill_preemption_window_ms       = 5000;
+    double prefill_preemption_min_decode_tps         = 4.0;
+    std::uint32_t prefill_preemption_min_wait_ms     = 10000;
+    std::uint32_t prefill_preemption_min_chunks      = 4;
+    std::uint32_t prefill_preemption_cooldown_ms     = 30000;
+    std::uint32_t prefill_preemption_max_per_request = 8;
     std::uint32_t log_stats_interval_ms    = 5000; // 0 disables periodic Engine throughput logs
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;
     std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;

@@ -5,7 +5,8 @@ FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS build
 ARG DEBIAN_FRONTEND=noninteractive
 ARG CUDA_ARCH=70
 ARG BUILD_JOBS=2
-RUN apt-get update && apt-get install --yes --no-install-recommends \
+RUN sed -i 's|http://archive.ubuntu.com|https://es.archive.ubuntu.com|g; s|http://security.ubuntu.com|https://es.archive.ubuntu.com|g' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update && apt-get install --yes --no-install-recommends \
         build-essential ca-certificates cmake git ninja-build pkg-config python3 \
         libavcodec-dev libavformat-dev libavutil-dev libcurl4-openssl-dev libswscale-dev libopenblas-serial-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -20,7 +21,10 @@ RUN cmake -S . -B /build -G Ninja \
 FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install --yes --no-install-recommends \
+# archive.ubuntu.com:80 and security.ubuntu.com:80 are unreachable from this build
+# network; route both suites through the verified HTTPS mirror es.archive.ubuntu.com.
+RUN sed -i 's|http://archive.ubuntu.com|https://es.archive.ubuntu.com|g; s|http://security.ubuntu.com|https://es.archive.ubuntu.com|g' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update && apt-get install --yes --no-install-recommends \
         ca-certificates curl python3 python3-venv tini ncurses-term \
         libavcodec60 libavformat60 libavutil58 libcurl4t64 libswscale7 libopenblas0-serial \
     && rm -rf /var/lib/apt/lists/* \

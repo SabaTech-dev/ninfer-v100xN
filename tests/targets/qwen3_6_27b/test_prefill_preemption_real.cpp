@@ -24,7 +24,11 @@ namespace {
 
 constexpr std::uint32_t kContext = 32768;
 constexpr std::uint32_t kChunk   = 1024;
-constexpr std::uint32_t kOutputs = 48;
+constexpr std::uint32_t kOutputs      = 48;
+// The yield waiter must finish decoding before the parked owner completes its resumed
+// prefill, so the owner's whole decode runs single-lane and stays comparable to its
+// single-request baseline (multi-row decode changes floating-point association by design).
+constexpr std::uint32_t kWaiterOutputs = 4;
 // Suspension boundaries probed: every early chunk frontier of a prompt that spans more chunks.
 constexpr std::uint32_t kForcedBoundaries = 5;
 
@@ -189,9 +193,9 @@ void exercise(const char* artifact, const std::optional<ninfer::SpeculativeOptio
             const auto long_result =
                 engine.generate(engine.prepare_tokens(long_prompt, false), greedy(kOutputs));
             const auto short_result =
-                engine.generate(engine.prepare_tokens(short_prompt, false), greedy(kOutputs / 2));
+                engine.generate(engine.prepare_tokens(short_prompt, false), greedy(kWaiterOutputs));
             require(long_result.generated_token_ids.size() == kOutputs &&
-                        short_result.generated_token_ids.size() == kOutputs / 2,
+                        short_result.generated_token_ids.size() == kWaiterOutputs,
                     tag + ": baseline generation ended before its token budget");
             if (decode_rounds == 1) {
                 long_baseline  = long_result.generated_token_ids;
@@ -229,11 +233,13 @@ void exercise(const char* artifact, const std::optional<ninfer::SpeculativeOptio
             run.speculative       = speculative;
             run.events            = &events;
             ninfer::Engine engine(options_for(artifact, run));
+            const auto stats_before = engine.runtime_stats();
             auto owner = engine.submit(engine.prepare_tokens(long_prompt, false), greedy(kOutputs));
             auto waiter =
-                engine.submit(engine.prepare_tokens(short_prompt, false), greedy(kOutputs / 2));
+                engine.submit(engine.prepare_tokens(short_prompt, false), greedy(kWaiterOutputs));
             const auto waiter_result = waiter.wait(nullptr, ninfer::CancellationView{});
             const auto owner_result  = owner.wait(nullptr, ninfer::CancellationView{});
+            const auto stats_after = engine.runtime_stats();
             require_exact(owner_result, long_baseline, tag + "/yield-owner");
             require_exact(waiter_result, short_baseline, tag + "/yield-waiter");
             require_resumed_once(owner_result, tag + "/yield-owner");
@@ -241,6 +247,11 @@ void exercise(const char* artifact, const std::optional<ninfer::SpeculativeOptio
             require(waiter_result.timings.first_token_seconds <
                         owner_result.timings.first_token_seconds,
                     tag + ": the waiter did not produce its first token before the parked owner");
+            // Every decode round had exactly one row: the waiter finished alone and the owner
+            // decoded alone, so the comparison against single-request baselines is meaningful.
+            require(stats_after.decode_row_rounds - stats_before.decode_row_rounds ==
+                        stats_after.decode_rounds - stats_before.decode_rounds,
+                    tag + ": a decode round mixed the parked owner with the waiter");
             require(events.size() == 2 && !events[0].resumed && events[1].resumed &&
                         events[0].id == events[1].id && events[0].index == 1 &&
                         events[0].frontier == 2 * kChunk && events[0].parked > 0,

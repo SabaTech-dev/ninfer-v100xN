@@ -1,6 +1,13 @@
 # Research: `--volta-fast-decode` over third-party PTQ NVFP4 — mechanism, gate, and viability
 
 Date: 2026-12-03 · Branch: `sabatech/v100-32g` (merged with `origin/master` @ `619ab704`) · Read-only study.
+
+> **Addendum (2026-12-03, after merging upstream PR #24).** With the cooperative TP2 decode port
+> in place the verdict below no longer holds as stated: on the production configuration the fast
+> path is 3.6–4.3% faster per decode round (19.9 → 19.2 ms), but MTP acceptance moved the other way
+> and committed tok/s did not improve (+0.5% single, −7% reuse, +0.6% C5, +1.5% C8; one run per
+> side). It still changes logits and acceptance and there is no GPQA for the combination, so it
+> remains disabled in production. Data: `ninfer-ab-pr24-20261203.md` in the ops workspace.
 Question: can a `--volta-fast-decode` variant be derived that yields gain on **PTQ** NVFP4 weights
 (llm-compressor / sakamakismile package, repacked by `tools/convert/qwen3_8_27b/convert_quasar_external.py`
 into the QUASAR v3 container contract), given that the code path was built and qualified against the

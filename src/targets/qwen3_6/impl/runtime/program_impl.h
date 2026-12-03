@@ -706,7 +706,10 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
     if (request_plan.archived_prefix) {
         restore_archived_prefix(sequence, *request_plan.archived_prefix, request_plan);
     }
+    // ResumePrefill restores from the request's own parked continuation, not from this
+    // lane's resident state; the branch below validates the record against the prompt.
     if (request_plan.reuse != ReusePath::FullReset &&
+        request_plan.reuse != ReusePath::ResumePrefill &&
         (!sequence.retained ||
          !qwen3_6::detail::prefix_matches(prompt, sequence.ledger, sequence.prefix_identity,
                                           request_plan.reuse_base))) {
@@ -884,6 +887,13 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             const SuspendedPrefill& suspended = *request_plan.suspended;
             if (suspended.cursor != base || base == 0 || base >= prompt_tokens) {
                 throw std::logic_error("suspended continuation does not match the planned frontier");
+            }
+            // Same request, same prompt: the parked ledger must still describe this prompt's
+            // first `base` tokens (the resident-path equivalent of the check above).
+            if (suspended.ledger.size() < base ||
+                !qwen3_6::detail::prefix_matches(prompt, suspended.ledger, suspended.prefix_identity,
+                                                 base)) {
+                throw std::logic_error("suspended continuation does not match the request prompt");
             }
             sequence.deferred_prefix_state.reset();
             sequence.kv.reset();

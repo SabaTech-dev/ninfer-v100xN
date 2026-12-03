@@ -97,7 +97,7 @@ std::int32_t gqa_small_t_split_count(std::int32_t window, std::int32_t tokens, D
 
 template <typename Geometry>
 std::int32_t gqa_small_t_launch_capacity(GqaExecutionEnvelope envelope, std::int32_t tokens,
-                                         DType dtype, std::int32_t batch_size = 1) {
+                                         DType dtype, std::int32_t batch_size) {
     std::int32_t capacity = 0;
     const auto include    = [&](std::uint32_t window) {
         if (window < envelope.min_visible_keys || window > envelope.max_visible_keys) { return; }
@@ -186,10 +186,12 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
                   (TokenTile == 5 || TokenTile == 6)) {
         const bool short_batch = Geometry::QHeads == 6 && MultiBatch && TokenTile == 5 &&
                                  partial_acc.dtype == DType::FP32;
-        constexpr bool tp4_single_verify = Geometry::QHeads == 6 && !MultiBatch && TokenTile == 5;
+        constexpr bool volta_single_verify =
+            (Geometry::QHeads == 6 || Geometry::QHeads == 12) && !MultiBatch && TokenTile == 5;
         if (volta_long_attention &&
-            (implementation_window > 16390 || short_batch || tp4_single_verify ||
-             (Geometry::QHeads == 6 && !MultiBatch && TokenTile == 6 && implementation_window <= 4096))) {
+            (implementation_window > 16390 || short_batch || volta_single_verify ||
+             ((Geometry::QHeads == 6 || Geometry::QHeads == 12) && !MultiBatch &&
+              TokenTile == 6 && implementation_window <= 16390))) {
             const __nv_bfloat16* new_k = nullptr;
             const __nv_bfloat16* new_v = nullptr;
             if constexpr (CacheInput::writes_cache) {
@@ -204,8 +206,9 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
     if constexpr ((Geometry::QHeads == 12 || Geometry::QHeads == 6) && TokenTile == 1) {
         const bool short_batch = Geometry::QHeads == 6 && MultiBatch && volta_long_attention &&
                                  (invocation.batch_size == 8 || implementation_window > 4096);
-        const bool short_single = Geometry::QHeads == 6 && !MultiBatch &&
-                                  volta_long_attention && implementation_window <= 4096;
+        const bool short_single = (Geometry::QHeads == 6 || Geometry::QHeads == 12) &&
+                                  !MultiBatch && volta_long_attention &&
+                                  implementation_window <= 16390;
         if (implementation_window > 16390 || short_batch || short_single) {
             const __nv_bfloat16* new_k = nullptr;
             const __nv_bfloat16* new_v = nullptr;
@@ -406,15 +409,16 @@ PagedKVBatchLayerView single_row_batch_view(const PagedKVLayerView& cache) {
 } // namespace
 
 std::int32_t gqa_attention_split_capacity(std::int32_t q_heads, std::int32_t tokens,
-                                          DType cache_dtype, GqaExecutionEnvelope envelope) {
-    if (tokens < 1 || (tokens > 6 && !gqa_attention_uses_wide_long_verify(
+                                          DType cache_dtype, GqaExecutionEnvelope envelope,
+                                          std::int32_t batch_size) {
+    if (batch_size < 1 || tokens < 1 || (tokens > 6 && !gqa_attention_uses_wide_long_verify(
             q_heads, tokens, cache_dtype, envelope)) ||
         (cache_dtype != DType::BF16 && cache_dtype != DType::I8) ||
         envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys) {
         throw std::invalid_argument("gqa_attention split capacity: invalid profile");
     }
     return dispatch_gqa_geometry(q_heads, [&]<typename Geometry>() {
-        return gqa_small_t_launch_capacity<Geometry>(envelope, tokens, cache_dtype);
+        return gqa_small_t_launch_capacity<Geometry>(envelope, tokens, cache_dtype, batch_size);
     });
 }
 
@@ -535,7 +539,8 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                              : nullptr);
         };
 #ifdef NINFER_VOLTA_BUILD
-        if constexpr (Int8 && Geometry::QHeads == 6 && !MultiBatch && !Offset) {
+        if constexpr (Int8 && (Geometry::QHeads == 6 || Geometry::QHeads == 12) &&
+                      !MultiBatch && !Offset) {
             if (invocation.selected_column != nullptr) {
                 if constexpr (Masked) {
                     if (implementation_window <= 4096) {
@@ -551,38 +556,44 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                 launch_staged.template operator()<1, true, false, kGqaHeadDim>();
                 return;
             }
-            if (envelope.volta_long_attention && invocation.width == 5 &&
-                implementation_window <= 4096 && splits <= 128) {
-                const dim3 grid(Geometry::QHeads, kGqaHeadDim / 128, 5);
-                gqa_attention_tp4_long_verify_reduce_kernel<Masked, 5, true>
-                    <<<grid, 128, 0, stream>>>(
-                        static_cast<const __nv_bfloat16*>(partial_acc.data),
-                        static_cast<const float*>(partial_m.data),
-                        static_cast<const float*>(partial_l.data),
-                        static_cast<const std::int32_t*>(pos.data),
-                        Masked ? static_cast<const std::int32_t*>(invocation.valid_columns->data)
-                               : nullptr,
-                        splits, static_cast<__nv_bfloat16*>(out.data), fused_gate);
-                return;
+            if constexpr (Geometry::QHeads == 6) {
+                if (envelope.volta_long_attention && invocation.width == 5 &&
+                    implementation_window <= 4096 && splits <= 128) {
+                    const dim3 grid(Geometry::QHeads, kGqaHeadDim / 128, 5);
+                    gqa_attention_tp4_long_verify_reduce_kernel<Masked, 5, true>
+                        <<<grid, 128, 0, stream>>>(
+                            static_cast<const __nv_bfloat16*>(partial_acc.data),
+                            static_cast<const float*>(partial_m.data),
+                            static_cast<const float*>(partial_l.data),
+                            static_cast<const std::int32_t*>(pos.data),
+                            Masked ? static_cast<const std::int32_t*>(invocation.valid_columns->data)
+                                   : nullptr,
+                            splits, static_cast<__nv_bfloat16*>(out.data), fused_gate);
+                    return;
+                }
             }
             if (fused_gate != nullptr) {
                 if (implementation_window <= 4096) {
                     launch_staged.template operator()<1, true, false, kGqaHeadDim, true>();
                 } else if (implementation_window > 65536 && invocation.width != 6) {
-                    const dim3 grid(Geometry::QHeads, kGqaHeadDim / 128, invocation.width);
-                    const auto launch_long = [&]<int Tokens>() {
-                        gqa_attention_tp4_long_verify_reduce_kernel<Masked, Tokens>
-                            <<<grid, 128, 0, stream>>>(
-                                static_cast<const __nv_bfloat16*>(partial_acc.data),
-                                static_cast<const float*>(partial_m.data),
-                                static_cast<const float*>(partial_l.data),
-                                static_cast<const std::int32_t*>(pos.data),
-                                Masked ? static_cast<const std::int32_t*>(invocation.valid_columns->data)
-                                       : nullptr,
-                                splits, static_cast<__nv_bfloat16*>(out.data), fused_gate);
-                    };
-                    if (invocation.width == 1) { launch_long.template operator()<1>(); }
-                    else { launch_long.template operator()<5>(); }
+                    if constexpr (Geometry::QHeads == 6) {
+                        const dim3 grid(Geometry::QHeads, kGqaHeadDim / 128, invocation.width);
+                        const auto launch_long = [&]<int Tokens>() {
+                            gqa_attention_tp4_long_verify_reduce_kernel<Masked, Tokens>
+                                <<<grid, 128, 0, stream>>>(
+                                    static_cast<const __nv_bfloat16*>(partial_acc.data),
+                                    static_cast<const float*>(partial_m.data),
+                                    static_cast<const float*>(partial_l.data),
+                                    static_cast<const std::int32_t*>(pos.data),
+                                    Masked ? static_cast<const std::int32_t*>(invocation.valid_columns->data)
+                                           : nullptr,
+                                    splits, static_cast<__nv_bfloat16*>(out.data), fused_gate);
+                        };
+                        if (invocation.width == 1) { launch_long.template operator()<1>(); }
+                        else { launch_long.template operator()<5>(); }
+                    } else {
+                        launch_staged.template operator()<8, true, false, kDChunk, true>();
+                    }
                 } else if (implementation_window > 32768 &&
                            invocation.width != 1 && invocation.width != 6) {
                     launch_staged.template operator()<16, false, false, kDChunk, true>();
@@ -603,7 +614,7 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                 return;
             }
         }
-        if constexpr (Int8 && Geometry::QHeads == 6) {
+        if constexpr (Int8 && (Geometry::QHeads == 6 || Geometry::QHeads == 12)) {
             if (envelope.volta_long_attention && implementation_window > 65536 &&
                 (MultiBatch || invocation.width != 6)) {
                 launch_staged.template operator()<8, true>();

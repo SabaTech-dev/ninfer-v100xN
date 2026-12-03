@@ -697,6 +697,9 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         throw std::invalid_argument("request transient region does not satisfy the plan");
     }
     const auto started = Clock::now();
+    // Filled by the ResumePrefill branch: work the parked lifetime already spent.
+    double resumed_prefill_seconds = 0.0;
+    double resumed_vision_seconds  = 0.0;
     // Save the outgoing branch before any truncation or overwrite. A plan pins its
     // selected archive across FIFO eviction and budget trimming.
     if (sequence.retained && (request_plan.archived_prefix ||
@@ -884,6 +887,8 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             if (!request_plan.suspended) {
                 throw std::logic_error("resume plan carries no suspended continuation");
             }
+            resumed_prefill_seconds = request_plan.suspended->prefill_seconds;
+            resumed_vision_seconds  = request_plan.suspended->vision_seconds;
             const SuspendedPrefill& suspended = *request_plan.suspended;
             if (suspended.cursor != base || base == 0 || base >= prompt_tokens) {
                 throw std::logic_error("suspended continuation does not match the planned frontier");
@@ -1001,6 +1006,10 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             sequence.rewrite_checkpoint.kind = prompt.identity.rewrite_checkpoint->kind;
         }
         request.timings            = {};
+        // A resumed prefill keeps the work its earlier lifetime already spent; the parked
+        // wall time itself is accounted separately by the executor.
+        request.timings.prefill_seconds = resumed_prefill_seconds;
+        request.timings.vision_seconds  = resumed_vision_seconds;
         request.pending            = {};
         sequence.mtp_draft_count   = 0;
         sequence.tail_hidden_valid = base == prompt_tokens && sequence.tail_hidden_valid;
@@ -1185,6 +1194,33 @@ SuspendedPrefill ProgramImplCore::suspend_prefill_lane(std::uint32_t lane,
     record.prefix_identity = sequence.prefix_identity;
     // The owned prompt travels with the request; the teardown below resets RequestControl.
     prompt_out = std::move(staged.prompt);
+    {
+        // Encoded media payloads are released chunk by chunk and a straddling media span is
+        // excluded by can_suspend_lane, so every item is either fully encoded (payload gone,
+        // embeddings already in the parked KV pages) or fully pending. Drop the spent items so
+        // re-planning sees a consistent prompt; pending items keep their payloads.
+        auto& items    = prompt_out.vision_items;
+        auto& payloads = prompt_out.media_payloads;
+        auto& hosts    = prompt_out.host_vision_embeddings;
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (i >= payloads.size() || payloads[i] == nullptr) { continue; }
+            if (kept != i) {
+                items[kept]    = std::move(items[i]);
+                payloads[kept] = std::move(payloads[i]);
+                if (i < hosts.size()) { hosts[kept] = std::move(hosts[i]); }
+            }
+            ++kept;
+        }
+        items.resize(kept);
+        payloads.resize(kept);
+        if (hosts.size() > kept) { hosts.resize(kept); }
+    }
+    {
+        const double vision_so_far = staged.vision ? staged.vision->elapsed_seconds() : 0.0;
+        record.vision_seconds  = vision_so_far;
+        record.prefill_seconds = std::max(0.0, staged.elapsed_seconds - vision_so_far);
+    }
     clear_lane(sequence, request);
     request.lifecycle = Lifecycle::Suspended;
     return record;

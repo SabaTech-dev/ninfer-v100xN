@@ -183,6 +183,10 @@ struct SuspendedPrefill {
     std::vector<std::shared_ptr<const PrefixKVChunk>> chunks; // text [+ backend] per rank
     std::vector<TokenId> ledger;
     qwen3_6::detail::ResidentPrefixIdentity prefix_identity;
+    // Work already spent before the suspension; re-added to the lane timings on resume so
+    // request_done reports the whole request, with parked wall time kept separately.
+    double prefill_seconds        = 0.0;
+    double vision_seconds         = 0.0;
     std::size_t host_bytes       = 0; // charged against the lane budget
     std::uint32_t suspension_count = 0;
 };

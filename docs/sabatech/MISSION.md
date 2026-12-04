@@ -2,7 +2,8 @@
 
 Production deployment state: `docs/sabatech/DEPLOYMENT.md` (CONFIG E since
 2026-11-30: huihui-abliterated full-NVFP4 under the QUASAR profile via
-`NINFER_ARTIFACT_PROFILE_OVERRIDE`, fork image `ninfer-v100:0.3.1-fork` since 2026-12-03).
+`NINFER_ARTIFACT_PROFILE_OVERRIDE`, fork image `ninfer-v100:0.3.1-share` with
+`--prefill-decode-share 50` since 2026-12-04).
 
 Mission: production-grade serving on **2× Tesla V100-SXM2 32GB, TP2**, targeting
 

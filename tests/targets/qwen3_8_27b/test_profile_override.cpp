@@ -1,7 +1,7 @@
 // NINFER_ARTIFACT_PROFILE_OVERRIDE: declared identity -> weights profile override.
 // Pure registry test: no artifact or GPU required.
 #include "artifact/reader.h"
-#include "targets/qwen3_6_27b/package.h"
+#include <ninfer/targets/qwen3_6_27b/package.h>
 
 #include <cstdlib>
 #include <iostream>

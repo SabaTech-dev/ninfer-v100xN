@@ -15,8 +15,8 @@ Decode time share enabled 2026-12-04 (Joker's order) after a three-window measur
   (upstream v0.3.1 + PR #24, SM70 TP2 cooperative decode) + the
   `NINFER_ARTIFACT_PROFILE_OVERRIDE` operator mapping (upstream PR #20) + the decode time share
   (`--prefill-decode-share`; the throughput log gains a per-round unit/host breakdown).
-  **Provenance gap: that branch was still uncommitted on 2026-12-04; production runs its working
-  tree.** Source-layout entrypoint: `/usr/local/bin/ninfer-serve`.
+  Branch commits `9fa62bde`, `92f8c950` and `2759cb3b` (pushed to the SabaTech fork); the two
+  upstream commits are PR tuxKOH/ninfer-v100xN#25. Source-layout entrypoint: `/usr/local/bin/ninfer-serve`.
 - **Standby unit**: `ninfer-orcarouter.service` (disabled, `Conflicts` with the active unit)
   carries the same image with the official QUASAR NVFP4 artifact (censored),
   `--volta-fast-decode` and `--prefill-decode-share 50`, without `--vision` and with the text

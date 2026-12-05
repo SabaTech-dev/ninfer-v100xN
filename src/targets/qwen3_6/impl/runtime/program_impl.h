@@ -988,6 +988,11 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             .reuse                      = request_plan.reuse,
             .mtp_bridge                 = request_plan.mtp_bridge,
         };
+        if (prefix_reuse_trace()) {
+            std::fprintf(stderr, "[prefix-reuse] start lane=%u path=%s base=%u prompt=%u setup_ms=%.1f\n",
+                         lane, reuse_path_name(request_plan.reuse), base, prompt_tokens,
+                         std::chrono::duration<double, std::milli>(Clock::now() - started).count());
+        }
         request.prefill.emplace(std::move(prefill));
         auto& staged = *request.prefill;
         if (staged.vision_plan) {
@@ -1272,6 +1277,10 @@ bool ProgramImplCore::has_retained_lane(std::uint32_t lane) const noexcept {
 
 void ProgramImplCore::evict_retained_lane(std::uint32_t lane) {
     if (!has_retained_lane(lane)) { return; }
+    if (prefix_reuse_trace()) {
+        std::fprintf(stderr, "[prefix-reuse] evict lane=%u frontier=%u\n", lane,
+                     sequences[lane].execution_frontier);
+    }
     archive_prefix(sequences[lane]);
     clear_lane(sequences[lane], requests[lane]);
 }
@@ -1417,6 +1426,11 @@ void ProgramImplCore::trim_prefix_history() {
             }
             if (removed) { continue; }
         }
+        if (prefix_reuse_trace()) {
+            std::fprintf(stderr, "[prefix-reuse] history-evict frontier=%u tokens=%llu budget=%u\n",
+                         prefix_history.front()->frontier, static_cast<unsigned long long>(tokens),
+                         prefix_cache_tokens);
+        }
         prefix_history.erase(prefix_history.begin()); // FIFO oldest branch, including its private suffix.
         for (auto& sequence : sequences) {
             sequence.prefix_chunks.clear();
@@ -1426,12 +1440,31 @@ void ProgramImplCore::trim_prefix_history() {
 }
 
 void ProgramImplCore::archive_prefix(SequenceState& sequence) {
-    if (!sequence.archived_snapshot.expired()) { return; }
+    const auto trace_started = Clock::now();
+    const auto skip = [&](const char* reason) {
+        if (prefix_reuse_trace() && sequence.retained) {
+            std::fprintf(stderr, "[prefix-reuse] archive-skip frontier=%u reason=%s\n",
+                         sequence.execution_frontier, reason);
+        }
+    };
+    if (!sequence.archived_snapshot.expired()) {
+        skip("snapshot-alive");
+        return;
+    }
     const std::uint32_t frontier = sequence.execution_frontier;
     const auto pages = prefix_page_count(frontier);
     if (prefix_cache_tokens == 0 || !sequence.retained || !sequence.history_enabled ||
         !sequence.kv || frontier == 0 || sequence.text_kv_valid < frontier ||
-        std::uint64_t(pages) * kPagedKVPageSize > prefix_cache_tokens) { return; }
+        std::uint64_t(pages) * kPagedKVPageSize > prefix_cache_tokens) {
+        skip(prefix_cache_tokens == 0                 ? "history-disabled"
+             : !sequence.retained                   ? "not-retained"
+             : !sequence.history_enabled            ? "lane-history-disabled"
+             : !sequence.kv                         ? "no-kv"
+             : frontier == 0                        ? "empty-frontier"
+             : sequence.text_kv_valid < frontier    ? "kv-shorter-than-frontier"
+                                                  : "over-history-budget");
+        return;
+    }
     // Archive capture must not recycle the lane's checkpoints: an admission plan
     // can already name one of them, even when the lane has room for only one image.
     std::vector<PrefixCheckpoint> saved_checkpoints;
@@ -1497,10 +1530,16 @@ void ProgramImplCore::archive_prefix(SequenceState& sequence) {
     // The final partially valid page must never be shared with a newly written suffix.
     sequence.shared_prefix_tokens = std::min(frontier, archive->mtp_valid == 0 ? frontier : archive->mtp_valid);
     trim_prefix_history();
+    if (prefix_reuse_trace()) {
+        std::fprintf(stderr, "[prefix-reuse] archive frontier=%u pages=%u chunks=%zu ms=%.1f\n", frontier,
+                     pages, archive->chunks.size(),
+                     std::chrono::duration<double, std::milli>(Clock::now() - trace_started).count());
+    }
 }
 
 void ProgramImplCore::restore_archived_prefix(SequenceState& sequence, const ArchivedPrefix& archive,
                                                const RequestPlanImpl& plan) {
+    const auto trace_started = Clock::now();
     const auto base = plan.reuse_base;
     sequence.kv.reset();
     reserve_sequence_kv(sequence, plan.text_kv_page_entitlement, plan.backend_kv_page_entitlement);
@@ -1549,6 +1588,11 @@ void ProgramImplCore::restore_archived_prefix(SequenceState& sequence, const Arc
     sequence.retained = true;
     sequence.prefix_chunks = archive.chunks;
     sequence.shared_prefix_tokens = mtp_base == 0 ? base : mtp_base;
+    if (prefix_reuse_trace()) {
+        std::fprintf(stderr, "[prefix-reuse] restore-archive frontier=%u pages=%u chunks=%zu ms=%.1f\n", base,
+                     pages, archive.chunks.size(),
+                     std::chrono::duration<double, std::milli>(Clock::now() - trace_started).count());
+    }
 }
 
 void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& request) noexcept {

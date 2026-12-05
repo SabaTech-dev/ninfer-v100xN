@@ -919,6 +919,16 @@ in prefill timing. `--no-prefix-reuse` also skips these captures. Vision, DFlash
 keep the existing frontier/turn/response rules and do not archive historical branches.
 See [prefix state ownership](maintainer/paged-kv-cache.md#10-prefix-reuse).
 
+Set `NINFER_PREFIX_REUSE_TRACE=1` to trace prefix reuse on stderr. The trace only writes and
+changes no decision. `[prefix-reuse]` lines explain every planned request that did not continue a
+lane holding a retained sequence or an archived branch: `path`, `common_tokens` (the agreeing token
+prefix with the lane's ledger), `identity_divergence` (the first position where token types or MRoPE
+positions differ), the checkpoint frontiers, `mtp_downgrade`, and the best agreement with the
+archived branches. `[prefix-reuse] archive`, `restore-archive` and `start` lines time the archive,
+the restore and the prefill setup; `archive-skip`, `evict` and `history-evict` lines name why an
+archive was skipped or a branch left retention. `[admission]` lines give each request's queue wait
+and prefill start time.
+
 The shared family runtime distinguishes `full_reset`, `append_frontier`,
 `restore_turn_checkpoint`, `restore_response_checkpoint`, and `restore_prefix_checkpoint`.
 Every restored checkpoint includes the

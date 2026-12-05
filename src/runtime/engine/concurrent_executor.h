@@ -17,6 +17,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -30,6 +32,16 @@
 #include <vector>
 
 namespace ninfer::runtime {
+
+// NINFER_PREFIX_REUSE_TRACE=1 also traces admissions on stderr: the queue wait and the prefill
+// start time of every request. It only writes and changes no decision.
+inline bool admission_trace() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_PREFIX_REUSE_TRACE");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
 
 template <class Instance>
 class ConcurrentExecutor {
@@ -932,8 +944,18 @@ private:
             }
             publish_runtime_stats();
             target_started                = true;
+            const auto admission_started   = Clock::now();
             const PrefillStepResult first = instance_.program->start_prefill_lane(
                 lane, std::move(request->prompt), std::move(selected_plan), transient);
+            if (admission_trace()) {
+                const auto now = Clock::now();
+                std::fprintf(
+                    stderr,
+                    "[admission] id=%llu lane=%u reusable=%u queue_ms=%.1f start_ms=%.1f\n",
+                    static_cast<unsigned long long>(request->id), lane, summary.reusable_prompt_tokens,
+                    std::chrono::duration<double, std::milli>(now - request->submitted).count(),
+                    std::chrono::duration<double, std::milli>(now - admission_started).count());
+            }
             if (!first.complete && (!prefill_lane_ || *prefill_lane_ != lane)) {
                 throw std::logic_error("partial prefill did not retain its execution owner");
             }

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 
@@ -53,6 +54,15 @@ std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
     const std::uint64_t decode_units =
         summary.effective_output_tokens == 0 ? 0ULL : summary.effective_output_tokens - 1ULL;
     return prefill_units + decode_units;
+}
+
+
+// Length of the agreeing token prefix of a prompt and a ledger.
+std::size_t common_prefix(const PreparedPromptData& prompt, const std::vector<TokenId>& ledger) {
+    const std::size_t count = std::min(prompt.token_ids.size(), ledger.size());
+    std::size_t index = 0;
+    while (index < count && prompt.token_ids[index] == ledger[index]) { ++index; }
+    return index;
 }
 
 } // namespace
@@ -276,6 +286,7 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
         }
     }
 
+    bool mtp_downgrade = false;
     if (speculative_backend == SpeculativeBackend::Mtp) {
         const bool append_ready =
             plan->reuse == ReusePath::AppendAtFrontier && sequence.tail_hidden_valid &&
@@ -289,6 +300,7 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
         if (plan->reuse != ReusePath::FullReset && !append_ready && !checkpoint_ready) {
             plan->reuse      = ReusePath::FullReset;
             plan->reuse_base = 0;
+            mtp_downgrade   = true;
             plan->archived_prefix.reset();
         }
     }
@@ -371,7 +383,52 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
              : 0ULL);
     plan->summary.service_work_quanta =
         projected_service_work(plan->summary, plan->reuse_base, prefill_chunk, prefill_splits);
+    if (prefix_reuse_trace() && plan->reuse != ReusePath::AppendAtFrontier) {
+        trace_reuse_decision(lane, prompt, base, *plan, mtp_downgrade);
+    }
     return RequestPlan(std::move(plan));
 }
+
+void ProgramImplCore::trace_reuse_decision(std::uint32_t lane, const PreparedPromptData& prompt,
+                                           const RequestBasePlanImpl& base,
+                                           const RequestPlanImpl& plan, bool mtp_downgrade) const {
+    const SequenceState& sequence = sequences[lane];
+    if (!sequence.retained && prefix_history.empty()) { return; }
+    std::fprintf(stderr,
+                 "[prefix-reuse] lane=%u path=%s base=%u prompt=%zu allow=%d reusable=%d capture=%d",
+                 lane, reuse_path_name(plan.reuse), plan.reuse_base, prompt.token_ids.size(),
+                 base.allow_prefix_reuse ? 1 : 0, prompt.identity.reusable ? 1 : 0,
+                 base.capture_prefix_checkpoints ? 1 : 0);
+    if (sequence.retained) {
+        std::fprintf(stderr,
+                     " retained=1 history_enabled=%d frontier=%u text_kv_valid=%u mtp_kv_valid=%u"
+                     " tail_hidden_valid=%d ledger=%zu identity=%zu common_tokens=%zu"
+                     " identity_divergence=%zu rewrite=%u checkpoints=",
+                     sequence.history_enabled ? 1 : 0, sequence.execution_frontier,
+                     sequence.text_kv_valid, sequence.mtp_kv_valid,
+                     sequence.tail_hidden_valid ? 1 : 0, sequence.ledger.size(),
+                     sequence.prefix_identity.size(), common_prefix(prompt, sequence.ledger),
+                     sequence.prefix_identity.identity_divergence(prompt),
+                     sequence.rewrite_checkpoint.valid ? sequence.rewrite_checkpoint.frontier : 0);
+        for (const auto& checkpoint : sequence.prefix_checkpoints) {
+            std::fprintf(stderr, "%u,", checkpoint.frontier);
+        }
+    } else {
+        std::fprintf(stderr, " retained=0");
+    }
+    std::size_t best           = 0;
+    std::uint32_t best_frontier = 0;
+    for (const auto& archive : prefix_history) {
+        const std::size_t common = common_prefix(prompt, archive->ledger);
+        if (common > best) {
+            best          = common;
+            best_frontier = archive->frontier;
+        }
+    }
+    std::fprintf(stderr,
+                 " archives=%zu archive_best_common=%zu archive_best_frontier=%u mtp_downgrade=%d\n",
+                 prefix_history.size(), best, best_frontier, mtp_downgrade ? 1 : 0);
+}
+
 
 } // namespace ninfer::targets::qwen3_6::detail::NINFER_QWEN36_RUNTIME_NS

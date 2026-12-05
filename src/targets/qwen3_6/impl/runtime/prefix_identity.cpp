@@ -112,6 +112,21 @@ void ResidentPrefixIdentity::truncate(std::size_t tokens) {
     vision_items_.resize(retained_items);
 }
 
+std::size_t ResidentPrefixIdentity::identity_divergence(const PreparedPromptData& prompt) const {
+    const std::size_t tokens = std::min(size(), prompt.token_types.size());
+    std::size_t index = 0;
+    while (index < tokens && prompt.token_types[index] == token_types_[index]) { ++index; }
+    std::size_t divergence = index;
+    if (prompt.positions.size() < 3 * tokens) { return divergence; }
+    for (std::size_t axis = 0; axis < positions_.size(); ++axis) {
+        const auto* prompt_axis = prompt.positions.data() + axis * prompt.token_ids.size();
+        index = 0;
+        while (index < tokens && prompt_axis[index] == positions_[axis][index]) { ++index; }
+        divergence = std::min(divergence, index);
+    }
+    return divergence;
+}
+
 bool ResidentPrefixIdentity::matches(const PreparedPromptData& prompt, std::size_t count) const {
     const std::size_t prompt_tokens = prompt.token_ids.size();
     if (count > prompt_tokens || count > size() || prompt.token_types.size() != prompt_tokens ||

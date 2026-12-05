@@ -18,6 +18,9 @@ public:
     void assign(const PreparedPromptData& prompt);
     void append_generated(std::size_t count, std::int32_t rope_delta);
     void truncate(std::size_t tokens);
+    // First index at which the prompt's token types or MRoPE positions stop matching this
+    // identity, or the length of the shorter side when they agree throughout.
+    [[nodiscard]] std::size_t identity_divergence(const PreparedPromptData& prompt) const;
 
     [[nodiscard]] std::size_t size() const noexcept { return token_types_.size(); }
 

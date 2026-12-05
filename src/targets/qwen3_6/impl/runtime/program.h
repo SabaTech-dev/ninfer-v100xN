@@ -20,6 +20,8 @@
 #include "targets/qwen3_6/impl/vision/host.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <array>
 #include <memory>
 #include <optional>
@@ -43,6 +45,27 @@ using ReusePath = ninfer::PrefixReusePath;
 [[nodiscard]] constexpr ReusePath restore_path(RewriteCheckpointKind kind) noexcept {
     return kind == RewriteCheckpointKind::TurnClosure ? ReusePath::RestoreTurnCheckpoint
                                                       : ReusePath::RestoreResponseCheckpoint;
+}
+
+// Operator diagnostics for prefix reuse, enabled by NINFER_PREFIX_REUSE_TRACE=1. They write to
+// stderr and never change a decision. The request log uses the same path names.
+inline bool prefix_reuse_trace() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_PREFIX_REUSE_TRACE");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+[[nodiscard]] inline const char* reuse_path_name(ReusePath path) noexcept {
+    switch (path) {
+        case ReusePath::AppendAtFrontier: return "append_frontier";
+        case ReusePath::RestoreTurnCheckpoint: return "restore_turn_checkpoint";
+        case ReusePath::RestoreResponseCheckpoint: return "restore_response_checkpoint";
+        case ReusePath::RestorePrefixCheckpoint: return "restore_prefix_checkpoint";
+        case ReusePath::FullReset: return "full_reset";
+    }
+    return "unknown";
 }
 
 enum class RewriteCheckpointAction : std::uint8_t {
@@ -584,6 +607,10 @@ private:
     [[nodiscard]] std::uint32_t ram_window_for(std::uint32_t occupied_context) const;
     void refresh_ram_kv(SequenceState& sequence, std::uint32_t frontier);
     [[nodiscard]] std::size_t prefix_checkpoint_bytes() const;
+    // NINFER_PREFIX_REUSE_TRACE: explains why a planned request did not continue this lane.
+    void trace_reuse_decision(std::uint32_t lane, const PreparedPromptData& prompt,
+                              const RequestBasePlanImpl& base, const RequestPlanImpl& plan,
+                              bool mtp_downgrade) const;
     void save_prefix_checkpoint(SequenceState& sequence, std::uint32_t frontier, const Tensor& hidden);
     PrefixCheckpoint capture_prefix_checkpoint(SequenceState& sequence, std::uint32_t frontier,
                                                 const Tensor& hidden,

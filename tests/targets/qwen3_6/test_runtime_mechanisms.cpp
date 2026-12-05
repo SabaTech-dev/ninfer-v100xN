@@ -268,6 +268,16 @@ void test_prefix_identity() {
     expect(!q36::detail::prefix_matches(changed_position, ledger, resident,
                                         changed_position.token_ids.size()),
            "different MRoPE positions must not reuse resident state");
+    expect(resident.identity_divergence(original) == original.token_ids.size(),
+           "an identical prompt has no identity divergence");
+    expect(resident.identity_divergence(changed_position) == 0,
+           "an identity divergence starts at the first changed position");
+    {
+        q36::PreparedPromptData changed_type = identity_prompt();
+        changed_type.token_types[2]         = 0;
+        expect(resident.identity_divergence(changed_type) == 2,
+               "an identity divergence starts at the first changed token type");
+    }
 
     resident.append_generated(1, original.rope_delta);
     ledger.push_back(12);

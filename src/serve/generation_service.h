@@ -38,6 +38,10 @@ struct GenerationMetrics {
     std::vector<std::uint64_t> speculative_accepted_per_position;
     std::uint32_t prefix_cache_hit_tokens     = 0;
     ninfer::PrefixReusePath prefix_reuse_path = ninfer::PrefixReusePath::FullReset;
+    // Full preemption bookkeeping (0 / 0.0 when the request was never suspended).
+    double suspended_seconds                   = 0.0;
+    std::uint32_t prefill_suspensions          = 0;
+    std::uint64_t engine_request_id            = 0;
 };
 
 struct GenerationOutcome {
@@ -97,7 +101,10 @@ struct ModelResidency {
 
 class GenerationService {
 public:
-    explicit GenerationService(ServeOptions options, LoadProgress load_progress = {});
+    using PrefillSuspensionObserver =
+        std::function<void(std::uint64_t, bool, std::uint32_t, std::size_t, std::uint32_t)>;
+    explicit GenerationService(ServeOptions options, LoadProgress load_progress = {},
+                               PrefillSuspensionObserver suspension_observer = {});
 
     [[nodiscard]] const ServeOptions& options() const noexcept { return options_; }
 
@@ -117,6 +124,13 @@ public:
     void offload_to_memory();
     void load_from_memory();
 
+    // Full preemption diagnostics: installed before the Engine is constructed and copied
+    // into every rebuilt EngineOptions (hot unload/load preserves it). Invoked on the
+    // executor thread; the callback must not reenter the service.
+    void set_prefill_suspension_observer(PrefillSuspensionObserver observer) {
+        prefill_suspension_observer_ = std::move(observer);
+    }
+
     [[nodiscard]] PreparedRequest prepare(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
@@ -132,6 +146,8 @@ private:
     [[nodiscard]] std::shared_ptr<RequestLifetime> acquire_request_lifetime() const;
 
     ServeOptions options_;
+    PrefillSuspensionObserver prefill_suspension_observer_;
+    std::string vision_endpoint_;
     std::unique_ptr<ninfer::Engine> engine_;
     ninfer::PromptCapabilities prompt_capabilities_;
     std::shared_ptr<RequestCapacity> request_capacity_;

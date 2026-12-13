@@ -120,13 +120,23 @@ metadata 和一份 shared executor workspace；否则该 `max_concurrency` 无�
 
 ### 2.4 Admission guarantees completion capacity
 
-NInfer 不支持 preemption，因此 request 只有在其 prompt、声明的最大生成长度和必要的临时增长都能
-获得完整资源承诺后才可 admission。已经 admitted 的 request 不会因为后来请求到达而被截断或逐出。
+默认情况下 NInfer 不支持 preemption：request 只有在其 prompt、声明的最大生成长度和必要的临时增长都能
+获得完整资源承诺后才可 admission，已经 admitted 的 request 不会因为后来请求到达而被截断或逐出。
+
+启用实验性的 full preemption（`--prefill-preemption`，见 docs/sabatech/DESIGN-preemption-full.md）时，
+这一保证变为“完成或精确挂起”。仅当 decode 持续饥饿、队首等待超过阈值、且释放 owner 资源后至少一个
+等待请求可以被 admission 时，executor 才在 chunk 边界（两个 unit 之间）挂起当前 prefill owner：把其
+精确 KV 页与 GDN/hidden checkpoint 导出到 host，释放其 KV entitlement 与 transient lease，并把 request
+重新排到挂起时刻已在等待的请求之后（受益者成为下一个队首；deadline 不延长）。重新 admission 时按 `ReusePath::ResumePrefill` 导入原页与 checkpoint，
+从同一 frontier 精确续算 suffix，输出与从未挂起时逐位一致。最短驻留、全局冷却和每请求挂起深度上限
+由 `EngineOptions` 的 `prefill_preemption_*` 参数约束；任一守卫拒绝时引擎照常执行下一个 prefill chunk。
 
 ### 2.5 One prefill owner
 
 同一时刻最多有一个 admitted request 拥有 prefill/finalization path。Suffix prefill 以 bounded chunk 为
 单位，在 decode rounds 之间运行。其他等待请求仍留在 host queue，不占 slot 或 model state。
+Full preemption 不改变这一不变量：挂起只在 boundary 发生，被挂起的 owner 先完全 teardown，之后才有
+新的 admission。
 
 ### 2.6 Single GPU execution owner
 

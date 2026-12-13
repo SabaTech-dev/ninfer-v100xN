@@ -95,8 +95,19 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     auto base                             = std::make_unique<RequestBasePlanImpl>();
     base->summary.prompt_tokens           = static_cast<std::uint32_t>(prompt.token_ids.size());
     base->summary.requested_output_tokens = options.requested_output_tokens;
-    const std::uint32_t capacity_output =
-        capacity - base->summary.prompt_tokens + static_cast<std::uint32_t>(1);
+    std::uint32_t request_capacity = capacity;
+    const bool resident_vision = prompt.has_media() && ram_kv.gpu_tokens != 0;
+    if (resident_vision) {
+        // Sparse retrieval currently inverts Text1D RoPE. Keep every multimodal
+        // token in the dense resident set, including temporary MTP lookahead.
+        request_capacity = std::min(capacity, RamKvOptions::dense_vision_limit(prefill_chunk, draft_window));
+        if (base->summary.prompt_tokens > request_capacity) {
+            throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                               "multimodal prompt exceeds the RAM-KV dense window of " +
+                                   std::to_string(request_capacity) + " tokens");
+        }
+    }
+    const std::uint32_t capacity_output = request_capacity - base->summary.prompt_tokens + 1U;
     base->summary.effective_output_tokens =
         std::min(options.requested_output_tokens, capacity_output);
     base->summary.effective_limit_reason = options.requested_output_tokens <= capacity_output
@@ -105,7 +116,7 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     base->summary.transient_alignment    = 1;
     base->summary.transient_bytes        = 0;
     base->sampling                       = translate_sampling(options.sampling);
-    base->allow_prefix_reuse             = options.allow_prefix_reuse;
+    base->allow_prefix_reuse             = options.allow_prefix_reuse && !resident_vision;
     base->capture_prefix_checkpoints = options.allow_prefix_reuse && prompt.identity.reusable &&
         !prompt.has_media() && ram_kv.gpu_tokens == 0 &&
         speculative_backend != SpeculativeBackend::DFlash &&
@@ -123,9 +134,10 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
         base->backend_kv_page_entitlement = pages_for_tokens(reserved_context_tokens);
     }
     if (ram_kv.gpu_tokens != 0) {
-        base->text_kv_page_entitlement = decoder->text_kv.pool().page_group_count();
+        base->text_kv_page_entitlement = pages_for_tokens(ram_kv.gpu_tokens);
         base->backend_kv_page_entitlement = decoder->mtp_cache() != nullptr
-            ? std::min(decoder->mtp_cache()->pool().page_group_count(), pages_for_tokens(capacity)) : 0U;
+            ? std::min(decoder->mtp_cache()->pool().page_group_count() / max_concurrency,
+                       pages_for_tokens(capacity)) : 0U;
     }
     base->summary.admission = runtime::AdmissionResources{
         .active_lanes     = 1,
@@ -185,7 +197,9 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
 
 RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
                                                    const PreparedPromptData& prompt,
-                                                   const RequestBasePlan& base_plan) {
+                                                   const RequestBasePlan& base_plan,
+                                                   const std::shared_ptr<const SuspendedPrefill>&
+                                                       suspended) {
     if (lane >= max_concurrency) { throw std::out_of_range("request lane is out of range"); }
     const RequestControl& request = requests[lane];
     const SequenceState& sequence = sequences[lane];
@@ -264,20 +278,42 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
         }
     }
 
+    // A parked continuation of this same request participates as one more candidate source.
+    // A resident/rewrite/checkpoint/history hit with a strictly larger matching frontier
+    // still wins (loops above already set reuse_base to it); on a tie or when the suspended
+    // frontier is the longest, the exact continuation resumes the suffix.
+    if (suspended && suspended->cursor >= plan->reuse_base && suspended->cursor > 0) {
+        const bool ready = suspended->checkpoint.image &&
+                           suspended->checkpoint.frontier == suspended->cursor &&
+                           std::all_of(suspended->chunks.begin(), suspended->chunks.end(),
+                                       [](const auto& chunk) { return chunk != nullptr; }) &&
+                           (speculative_backend != SpeculativeBackend::Mtp ||
+                            suspended->mtp_valid >= suspended->cursor - 1);
+        if (ready) {
+            plan->reuse      = ReusePath::ResumePrefill;
+            plan->reuse_base = suspended->cursor;
+            plan->suspended  = suspended;
+        }
+    }
+
     if (speculative_backend == SpeculativeBackend::Mtp) {
         const bool append_ready =
             plan->reuse == ReusePath::AppendAtFrontier && sequence.tail_hidden_valid &&
             decoder->mtp_cache() != nullptr &&
             (plan->reuse_base == 0 || sequence.mtp_kv_valid >= plan->reuse_base - 1);
         const bool checkpoint_ready = (is_rewrite_checkpoint_restore(plan->reuse) ||
-                                       plan->reuse == ReusePath::RestorePrefixCheckpoint) &&
+                                       plan->reuse == ReusePath::RestorePrefixCheckpoint ||
+                                       plan->reuse == ReusePath::ResumePrefill) &&
                                       decoder->mtp_cache() != nullptr && plan->reuse_base != 0 &&
-                                      (plan->archived_prefix ? plan->archived_prefix->mtp_valid : sequence.mtp_kv_valid) >=
+                                      (plan->archived_prefix ? plan->archived_prefix->mtp_valid
+                                       : plan->suspended    ? plan->suspended->mtp_valid
+                                                            : sequence.mtp_kv_valid) >=
                                           plan->reuse_base - 1;
         if (plan->reuse != ReusePath::FullReset && !append_ready && !checkpoint_ready) {
             plan->reuse      = ReusePath::FullReset;
             plan->reuse_base = 0;
             plan->archived_prefix.reset();
+            plan->suspended.reset();
         }
     }
 
@@ -327,6 +363,11 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
             plan->mtp_bridge  = plan->reuse_base < plan->summary.prompt_tokens
                                     ? MtpBridgeMode::BeforeSuffix
                                     : MtpBridgeMode::AfterExactHit;
+        } else if (plan->reuse == ReusePath::ResumePrefill) {
+            // The MTP bridge was consumed before the first suffix chunk; suspension is
+            // forbidden at cursor == base, so the resumed suffix needs no new bridge.
+            plan->prepare_mtp = true;
+            plan->mtp_bridge  = MtpBridgeMode::None;
         }
     }
 

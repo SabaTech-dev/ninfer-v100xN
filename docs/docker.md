@@ -4,15 +4,15 @@
 的 `qwen3_8_27b_nvfp4.ninfer`，完成后打开 TUI。按 `s` 加载模型并启动 API，
 再按 `s` 停止；`q` 停止服务并退出。首次下载需要足够的磁盘空间。
 
-## v0.2.2 成品镜像
+## v0.3.1 成品镜像
 
-Release 附件包含 `ninfer-0.2.2-docker-linux-amd64.tar.gz`。下载后直接加载，无需编译：
+Release 附件包含 `ninfer-0.3.1-docker-linux-amd64.tar.gz`。下载后直接加载，无需编译：
 
 ```bash
-docker load -i ninfer-0.2.2-docker-linux-amd64.tar.gz
+docker load -i ninfer-0.3.1-docker-linux-amd64.tar.gz
 docker run --rm -it --gpus all --ipc=host -p 8080:8080 \
   -v ninfer-models:/Models/ninfer-V100X2 \
-  -v ninfer-data:/data ninfer-v100:0.2.2
+  -v ninfer-data:/data ninfer-v100:0.3.1
 ```
 
 该镜像直接使用同版 Linux SM70 预编译包中的程序和依赖，默认下载 QUASAR v3 并打开 TUI。
@@ -25,7 +25,7 @@ docker run --rm -it --gpus all --ipc=host -p 8080:8080 \
 ```bash
 docker run --rm --name ninfer-tp4 --gpus '"device=0,1,2,3"' --ipc=host \
   -p 8080:8080 -v /path/to/quasar-v3:/models:ro \
-  --entrypoint /opt/ninfer/bin/ninfer-serve ninfer-v100:0.2.2 \
+  --entrypoint /opt/ninfer/bin/ninfer-serve ninfer-v100:0.3.1 \
   /models/qwen3_8_27b_nvfp4.ninfer --host 0.0.0.0 --port 8080 \
   --tp 4 --devices 0,1,2,3 --max-context 262144 --kv-dtype int8 \
   --prefill-chunk 2560 --max-concurrency 1 \
@@ -36,6 +36,28 @@ docker run --rm --name ninfer-tp4 --gpus '"device=0,1,2,3"' --ipc=host \
 
 256K 是输入与输出合计的容量；上下文剩余量仍会限制实际输出。
 两个数值实验均开启，可能改变 logits、草稿接受率和输出，未做当前组合的新 GPQA。
+
+## 无头服务（后台启动）
+
+已有模型时可直接通过 Compose 启动 API，无需 TUI 或终端：
+
+```bash
+mkdir -p models data
+cp .env.example .env
+# 将 .ninfer 模型放入 models，并在 .env 中填写容器内 NINFER_MODEL 路径。
+docker compose -f docker-compose-headless.yml config
+docker compose -f docker-compose-headless.yml up -d
+docker compose -f docker-compose-headless.yml logs -f
+```
+
+使用前先载入上述成品镜像，或运行 `docker build -t ninfer-v100:0.3.1 .`。
+默认 TP2、262144（256K）总上下文、INT8 KV、MTP4、一个活动请求，API 映射到宿主机 8080。
+TP4 时在 `.env` 中设置 `NINFER_TP=4` 和 `NINFER_DEVICES=0,1,2,3`。
+`NINFER_API_KEY` 留空时不启用认证；设置后健康检查也会携带该密钥。
+`--lm-head-draft`、`--volta-long-attention` 和 `--volta-fast-decode` 默认开启，
+可能改变 logits、草稿接受率和输出；关闭时注释 Compose `command` 中对应行。
+其他常用参数见 `.env.example`；视觉开关在 Compose 的 `command` 中启用。
+此配置直接运行 `ninfer-serve`，不会下载模型或读取 TUI 配置。
 
 ## 启动
 
@@ -55,10 +77,10 @@ Vision 和两个数值实验关闭。API 在容器内监听 `0.0.0.0:8080`，映
 无需 Compose 的等价命令：
 
 ```bash
-docker build -t ninfer-v100:0.2.2 .
+docker build -t ninfer-v100:0.3.1 .
 docker run --rm -it --gpus all --ipc=host -p 8080:8080 \
   -v ninfer-models:/Models/ninfer-V100X2 \
-  -v ninfer-data:/data ninfer-v100:0.2.2
+  -v ninfer-data:/data ninfer-v100:0.3.1
 ```
 
 构建并行度默认 2，可用 `NINFER_BUILD_JOBS=2 docker compose build` 调低；
@@ -93,7 +115,7 @@ NINFER_MODEL=https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer \
 ```bash
 docker run --rm -it --gpus all --ipc=host -p 8080:8080 \
   -v /Models/ninfer-V100X2:/Models/ninfer-V100X2 \
-  -v ninfer-data:/data ninfer-v100:0.2.2 \
+  -v ninfer-data:/data ninfer-v100:0.3.1 \
   --model /Models/ninfer-V100X2/qwen3_8_27b_q4_k_m.ninfer --profile q4-mtp3
 ```
 

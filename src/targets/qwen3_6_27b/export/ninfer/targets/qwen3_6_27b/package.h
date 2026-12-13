@@ -99,6 +99,7 @@ struct Package {
     using RequestBasePlan = qwen3_6::RequestBasePlan<detail::Variant>;
     using RequestPlan     = qwen3_6::RequestPlan<detail::Variant>;
     using Program         = qwen3_6::Program<detail::Variant>;
+    using SuspendedPrefill = qwen3_6::SuspendedPrefill;
 
     [[nodiscard]] static ModelSamplingDefaults sampling_defaults(std::string_view model);
     [[nodiscard]] static WeightsProfile resolve_weights(const artifact::ArtifactIdentity& identity);

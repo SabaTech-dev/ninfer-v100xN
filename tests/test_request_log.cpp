@@ -335,7 +335,45 @@ int main() {
     failures += check(Json::parse(format_request_done_json("serve-test", 3002, context, outcome))
                           .at("result").at("prefix_reuse_path") == "restore_prefix_checkpoint",
                       "partial prefix checkpoint reuse path missing");
+    outcome.metrics.prefix_reuse_path = ninfer::PrefixReusePath::ResumePrefill;
+    failures += check(Json::parse(format_request_done_json("serve-test", 3003, context, outcome))
+                          .at("result").at("prefix_reuse_path") == "resume_prefill",
+                      "resume-prefill reuse path missing");
     outcome.metrics.prefix_reuse_path = ninfer::PrefixReusePath::RestoreResponseCheckpoint;
+    // Full preemption bookkeeping: a never-suspended request carries zeros, a suspended one
+    // carries its count/seconds/engine id, and the correlated events serialize their payload.
+    failures += check(done.at("suspended").at("count") == 0 &&
+                          done.at("timings_seconds").at("suspended").get<double>() == 0.0 &&
+                          done.at("engine_request_id") == 0,
+                      "request_done must carry zero suspension bookkeeping by default");
+    outcome.metrics.suspended_seconds   = 1.25;
+    outcome.metrics.prefill_suspensions = 2;
+    outcome.metrics.engine_request_id   = 77;
+    const Json suspended =
+        Json::parse(format_request_done_json("serve-test", 3004, context, outcome));
+    failures += check(suspended.at("suspended").at("count") == 2 &&
+                          suspended.at("timings_seconds").at("suspended").get<double>() == 1.25 &&
+                          suspended.at("engine_request_id") == 77,
+                      "suspension bookkeeping missing from request_done");
+    failures += check(format_request_done(context, outcome).find("suspended=2x/1.25s") !=
+                          std::string::npos,
+                      "console suspension summary missing");
+    const Json suspended_event =
+        Json::parse(format_suspension_json("serve-test", 3010, 77, false, 65536, 123456, 1));
+    const Json resumed_event =
+        Json::parse(format_suspension_json("serve-test", 3011, 77, true, 65536, 123456, 1));
+    failures += check(suspended_event.at("event") == "request_suspended" &&
+                          resumed_event.at("event") == "request_resumed" &&
+                          suspended_event.at("schema_version") == kRequestLogSchemaVersion,
+                      "suspension event names or schema mismatch");
+    failures += check(suspended_event.at("engine_request_id") == 77 &&
+                          suspended_event.at("suspension").at("frontier_tokens") == 65536 &&
+                          suspended_event.at("suspension").at("parked_bytes") == 123456 &&
+                          suspended_event.at("suspension").at("index") == 1,
+                      "suspension event payload mismatch");
+    failures += check(format_suspension(77, false, 65536, 123456, 1).find("suspended #1") !=
+                          std::string::npos,
+                      "console suspension record mismatch");
     failures += check(done.at("timings_seconds").at("decode").get<double>() ==
                           outcome.metrics.decode_seconds,
                       "decode time lost precision");
@@ -381,10 +419,13 @@ int main() {
     throughput.scheduler.prefilling_requests   = 1;
     throughput.scheduler.decode_ready_requests = 1;
     throughput.scheduler.waiting_requests      = 3;
+    throughput.prefill_suspensions             = 1;
+    throughput.scheduler.suspended_requests    = 1;
     const std::string human_throughput         = format_throughput(throughput);
     failures += check(human_throughput.find("prefill=50.0tok/s") != std::string::npos &&
                           human_throughput.find("decode=20.0tok/s") != std::string::npos &&
-                          human_throughput.find("avg_decode_batch=1.80") != std::string::npos,
+                          human_throughput.find("avg_decode_batch=1.80") != std::string::npos &&
+                          human_throughput.find("suspended=1") != std::string::npos,
                       "human throughput report mismatch");
     const Json throughput_json =
         Json::parse(format_throughput_json("serve-test", 5000, throughput));
@@ -397,6 +438,9 @@ int main() {
     failures += check(throughput_json.at("speculative").at("drafted_tokens") == 30 &&
                           throughput_json.at("speculative").at("accepted_tokens") == 23,
                       "real-time speculative token deltas mismatch");
+    failures += check(throughput_json.at("prefill_suspensions") == 1 &&
+                          throughput_json.at("scheduler").at("suspended") == 1,
+                      "throughput suspension deltas or scheduler snapshot mismatch");
 
     const std::string console_prefix =
         format_console_log_prefix(std::chrono::system_clock::time_point{}, ConsoleLogLevel::Info);

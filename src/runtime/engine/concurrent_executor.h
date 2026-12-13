@@ -37,6 +37,7 @@ class ConcurrentExecutor {
 
 public:
     using Package  = typename Instance::Package;
+    using SuspendedPrefill = typename Package::SuspendedPrefill;
     using Program  = typename Package::Program;
     using BasePlan = typename Package::RequestBasePlan;
     using Plan     = typename Package::RequestPlan;
@@ -47,12 +48,28 @@ public:
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           prefill_decode_rounds_(options.prefill_decode_rounds),
+          prefill_preemption_(options.prefill_preemption),
+          preemption_window_(std::chrono::milliseconds(options.prefill_preemption_window_ms)),
+          preemption_min_decode_tps_(options.prefill_preemption_min_decode_tps),
+          preemption_min_wait_(std::chrono::milliseconds(options.prefill_preemption_min_wait_ms)),
+          preemption_min_chunks_(options.prefill_preemption_min_chunks),
+          preemption_cooldown_(std::chrono::milliseconds(options.prefill_preemption_cooldown_ms)),
+          preemption_max_per_request_(options.prefill_preemption_max_per_request),
+          preemption_force_chunks_(options.prefill_preemption_force_chunks),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
-          admission_capacity_(instance.program->admission_capacity()) {
+          admission_capacity_(instance.program->admission_capacity()),
+          full_batch_decode_observer_(options.full_batch_decode_observer),
+          prefill_suspension_observer_(options.prefill_suspension_observer) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0 ||
             prefill_decode_rounds_ == 0 || prefill_decode_rounds_ > 64) {
             throw std::invalid_argument("concurrent executor bounds are invalid");
+        }
+        if (options.prefill_preemption &&
+            (preemption_window_.count() <= 0 || preemption_min_wait_.count() <= 0 ||
+             preemption_cooldown_.count() <= 0 || !(preemption_min_decode_tps_ > 0.0) ||
+             preemption_min_chunks_ == 0 || preemption_max_per_request_ == 0)) {
+            throw std::invalid_argument("concurrent executor preemption bounds are invalid");
         }
         if (admission_capacity_.active_lanes != max_concurrency_ ||
             admission_capacity_.main_kv_pages == 0) {
@@ -157,7 +174,8 @@ public:
         std::shared_ptr<Request> request;
         try {
             auto output = instance_.loaded->frontend.make_output_session(prompt, options.stop,
-                                                                         options.output);
+                                                                         options.output,
+                                                                         options.execution.thinking_budget);
             // CPU media work must not hold the device/execution mutex or stall active decode.
             const double host_vision_seconds = instance_.program->prepare_media(
                 prompt, preparation);
@@ -255,6 +273,10 @@ private:
         {
             std::lock_guard lock(queue_mutex_);
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
+            snapshot.suspended_requests = 0;
+            for (const auto& queued : pending_) {
+                if (queued->suspended.valid()) { ++snapshot.suspended_requests; }
+            }
         }
         snapshot.prefilling_requests = prefill_lane_.has_value() ? 1U : 0U;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -262,6 +284,7 @@ private:
             ++snapshot.running_requests;
             if (slots_[lane]->decode_ready) { ++snapshot.decode_ready_requests; }
         }
+        sample_decode_rate(cumulative_stats_);
         std::lock_guard lock(stats_mutex_);
         published_stats_ = snapshot;
     }
@@ -354,6 +377,13 @@ private:
         std::uint64_t remaining_service_work = 0;
         std::uint64_t backfill_epoch         = 0;
         BackfillClass backfill_class         = BackfillClass::None;
+        // Full preemption: the parked continuation of this request's suspended prefill, the
+        // moment it was parked, its suspension depth (bounded) and the accumulated parked
+        // wall time, surfaced as GenerationTimings::suspended_seconds.
+        SuspendedPrefill suspended;
+        std::optional<Clock::time_point> suspended_at;
+        std::uint32_t prefill_suspension_count = 0;
+        double suspended_seconds_total         = 0.0;
 
         std::mutex mutex;
         std::condition_variable cv;
@@ -488,8 +518,11 @@ private:
         if (request->lane) {
             result.timings = instance_.program->generation_timings_lane(*request->lane);
             result.timings.prepare_seconds = request->prepare_seconds;
+            result.timings.suspended_seconds = request->suspended_seconds_total;
             result.speculative = instance_.program->speculative_stats_lane(*request->lane);
         }
+        result.prefill_suspensions = request->prefill_suspension_count;
+        result.engine_request_id   = request->id;
         if (request->first_token) {
             result.timings.first_token_seconds =
                 request->prepare_seconds +
@@ -670,7 +703,8 @@ private:
                 throw std::logic_error("decode-ready request has no generation budget");
             }
             membership.lanes[membership.size]   = lane;
-            membership.budgets[membership.size] = request->budget->round_budget();
+            membership.budgets[membership.size] =
+                request->output.round_budget(request->budget->round_budget());
             ++membership.size;
         }
         return membership;
@@ -729,6 +763,149 @@ private:
         }
     }
 
+    // ---- Full preemption (design docs/sabatech/DESIGN-preemption-full.md §4) --------------
+    //
+    // Suspension is best-effort and admission-driven: the prefill owner is parked at a chunk
+    // boundary only when decode starves AND the queue head has waited long enough AND some
+    // pending request provably fits once the owner's pages return to the pool. Residency,
+    // cooldown and bounded depth keep it from thrashing; if any guard refuses, the engine
+    // simply runs the next prefill chunk.
+
+    struct DecodeRateSample {
+        Clock::time_point at;
+        std::uint64_t committed_decode_tokens;
+    };
+
+    void sample_decode_rate(const RuntimeStats& cumulative) {
+        const auto now = Clock::now();
+        decode_rate_samples_.push_back({now, cumulative.committed_decode_tokens});
+        const auto horizon = now - preemption_window_;
+        while (decode_rate_samples_.size() > 2 &&
+               decode_rate_samples_[1].at <= horizon) {
+            decode_rate_samples_.pop_front();
+        }
+        if (decode_rate_samples_.front().at < now - preemption_window_ * 4) {
+            decode_rate_samples_.pop_front();
+        }
+    }
+
+    // Aggregate committed decode rate over the sliding window W, or nullopt when the window
+    // has not been observed long enough to measure.
+    [[nodiscard]] std::optional<double> decode_rate_over_window() const {
+        if (decode_rate_samples_.size() < 2) { return std::nullopt; }
+        const auto& latest = decode_rate_samples_.back();
+        const auto horizon = latest.at - preemption_window_;
+        if (decode_rate_samples_.front().at > horizon) { return std::nullopt; }
+        const DecodeRateSample* base = &decode_rate_samples_.front();
+        for (const auto& sample : decode_rate_samples_) {
+            if (sample.at <= horizon) { base = &sample; } else { break; }
+        }
+        const double seconds = std::chrono::duration<double>(latest.at - base->at).count();
+        if (seconds <= 0.0) { return std::nullopt; }
+        return static_cast<double>(latest.committed_decode_tokens - base->committed_decode_tokens) /
+               seconds;
+    }
+
+    // Usefulness (§4.1): with the owner's resources released, at least one pending request's
+    // base-plan admission vector fits on the capacity the Engine can actually grant. Pending
+    // requests are planned lazily at admission, so the candidate is planned here (host-only
+    // work, executor thread) before its vector is read.
+    [[nodiscard]] bool suspension_has_beneficiary(const std::shared_ptr<Request>& owner) {
+        AdmissionResources used{0, 0, 0};
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto& active = slots_[lane];
+            if (!active || active == owner) { continue; }
+            used.active_lanes += active->admission_resources.active_lanes;
+            used.main_kv_pages += active->admission_resources.main_kv_pages;
+            used.backend_kv_pages += active->admission_resources.backend_kv_pages;
+        }
+        std::vector<std::shared_ptr<Request>> queued;
+        {
+            std::lock_guard lock(queue_mutex_);
+            queued.assign(pending_.begin(), pending_.end());
+        }
+        for (const auto& candidate : queued) {
+            if (candidate == owner) { continue; }
+            if (!candidate->base_plan) {
+                try {
+                    ensure_base_plan(candidate);
+                } catch (...) {
+                    continue; // an unplannable waiter is not a beneficiary
+                }
+            }
+            if (!candidate->base_plan) { continue; }
+            AdmissionResources projected = used;
+            const AdmissionResources& need = candidate->base_plan->summary().admission;
+            projected.active_lanes += need.active_lanes;
+            projected.main_kv_pages += need.main_kv_pages;
+            projected.backend_kv_pages += need.backend_kv_pages;
+            if (admission_resources_fit(projected, admission_capacity_)) { return true; }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool preemption_should_suspend() {
+        if (!prefill_preemption_ || !prefill_lane_) { return false; }
+        const auto now = Clock::now();
+        if (ever_suspended_ && now - last_suspension_ < preemption_cooldown_) { return false; }
+        if (owner_chunks_since_start_ < preemption_min_chunks_) { return false; }
+        const std::uint32_t lane = *prefill_lane_;
+        const auto owner = slots_[lane];
+        if (!owner || owner->cancelled.load(std::memory_order_acquire)) { return false; }
+        if (owner->prefill_suspension_count >= preemption_max_per_request_) { return false; }
+        if (!instance_.program->can_suspend_lane(lane)) { return false; }
+        if (preemption_force_chunks_ != 0) {
+            // Deterministic test seam: the exact chunk count replaces the wall-clock policy.
+            return owner_chunks_since_start_ >= preemption_force_chunks_;
+        }
+        // (a) decode starvation sustained over the window, and (b) a waiting head that has
+        // waited past T_wait. Both are required (decision §11.2).
+        const auto rate = decode_rate_over_window();
+        if (!rate || *rate >= preemption_min_decode_tps_) { return false; }
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (pending_.empty()) { return false; }
+            if (now - pending_.front()->submitted < preemption_min_wait_) { return false; }
+        }
+        return suspension_has_beneficiary(owner);
+    }
+
+    void suspend_prefill_owner() {
+        const std::uint32_t lane = *prefill_lane_;
+        const auto request       = slots_[lane];
+        auto suspended = instance_.program->suspend_prefill_lane(lane, request->prompt);
+        instance_.request_memory.deactivate();
+        prefill_lane_.reset();
+        slots_[lane].reset();
+        invalidate_lane_plans(lane);
+        request->lane.reset();
+        request->suspended            = std::move(suspended);
+        request->suspended_at         = Clock::now();
+        last_suspension_              = *request->suspended_at;
+        ever_suspended_               = true;
+        owner_chunks_since_start_     = 0;
+        ++request->prefill_suspension_count;
+        ++cumulative_stats_.prefill_suspensions;
+        if (prefill_suspension_observer_) {
+            prefill_suspension_observer_(request->id, /*resumed=*/false,
+                                         request->suspended.frontier_tokens(),
+                                         request->suspended.host_bytes(),
+                                         request->prefill_suspension_count);
+        }
+        {
+            // The suspended owner yields its turn to the requests that were already waiting:
+            // it re-enters BEHIND them (tail), so the beneficiary the policy verified is the
+            // next head and takes the prefill-owner slot. Requests arriving later still queue
+            // behind it. Deadline is not extended (decision §11.5). A head requeue would
+            // re-admit the owner at the very next boundary and starve the beneficiary, which
+            // is exactly the case the policy suspended for.
+            std::lock_guard lock(queue_mutex_);
+            pending_.push_back(request);
+        }
+        queue_cv_.notify_all();
+        publish_runtime_stats();
+    }
+
     void run_prefill_step() {
         if (!prefill_lane_) { throw std::logic_error("no request owns staged prefill"); }
         const std::uint32_t lane = *prefill_lane_;
@@ -737,6 +914,7 @@ private:
             throw std::logic_error("staged prefill lane has invalid request state");
         }
         const PrefillStepResult step  = instance_.program->advance_prefill_lane(lane);
+        ++owner_chunks_since_start_;
         const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
         resolve_prefill_step(request, step, cancel_at_boundary);
         publish_runtime_stats();
@@ -777,8 +955,8 @@ private:
             return;
         }
         request->lane_plans[lane].reset();
-        request->lane_plans[lane].emplace(
-            instance_.program->plan_request_for_lane(lane, request->prompt, *request->base_plan));
+        request->lane_plans[lane].emplace(instance_.program->plan_request_for_lane(
+            lane, request->prompt, *request->base_plan, request->suspended));
         request->lane_plan_versions[lane] = lane_plan_versions_[lane];
     }
 
@@ -881,6 +1059,7 @@ private:
         const bool needs_prefill = summary.reusable_prompt_tokens < summary.prompt_tokens;
         bool target_started      = false;
         try {
+            request->output.validate_output_capacity(summary.effective_output_tokens);
             request->budget.emplace(summary.effective_output_tokens,
                                     summary.effective_limit_reason);
             request->generated.reserve(summary.effective_output_tokens);
@@ -906,6 +1085,23 @@ private:
             if (!first.complete && (!prefill_lane_ || *prefill_lane_ != lane)) {
                 throw std::logic_error("partial prefill did not retain its execution owner");
             }
+            if (request->suspended.valid()) {
+                // The plan consumed the parked continuation; the exact suffix is now live.
+                ++cumulative_stats_.prefill_resumes;
+                request->suspended_seconds_total +=
+                    std::chrono::duration<double>(Clock::now() - *request->suspended_at).count();
+                request->suspended_at.reset();
+                if (prefill_suspension_observer_) {
+                    prefill_suspension_observer_(request->id, /*resumed=*/true,
+                                                 request->suspended.frontier_tokens(),
+                                                 request->suspended.host_bytes(),
+                                                 request->prefill_suspension_count);
+                }
+                request->suspended = {};
+            }
+            // start_prefill_lane already executed the owner's first chunk; it counts as
+            // residency for the suspension policy.
+            owner_chunks_since_start_ = first.complete ? 0 : 1;
             const bool cancel_at_boundary = request->cancelled.load(std::memory_order_acquire);
             resolve_prefill_step(request, first, cancel_at_boundary);
             publish_runtime_stats();
@@ -1197,11 +1393,16 @@ private:
         }
         ++cumulative_stats_.decode_rounds;
         cumulative_stats_.decode_row_rounds += lanes.size();
+        const double elapsed = std::chrono::duration<double>(Clock::now() - round_started).count();
+        cumulative_stats_.decode_wall_seconds += elapsed;
+        std::uint32_t committed = 0;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            if (!cancelled[row]) { cumulative_stats_.committed_decode_tokens += accepted[row]; }
+            if (!cancelled[row]) { committed += accepted[row]; }
         }
-        cumulative_stats_.decode_wall_seconds +=
-            std::chrono::duration<double>(Clock::now() - round_started).count();
+        cumulative_stats_.committed_decode_tokens += committed;
+        if (full_batch_decode_observer_ && lanes.size() == max_concurrency_) {
+            full_batch_decode_observer_(elapsed, committed);
+        }
         publish_runtime_stats();
     }
 
@@ -1260,6 +1461,11 @@ private:
                 const RoundMembership membership = build_round_membership();
 
                 if (prefill_lane_) {
+                    if (preemption_should_suspend()) {
+                        suspend_prefill_owner();
+                        previous_unit_was_decode = false;
+                        continue;
+                    }
                     if (!membership.empty() &&
                         decode_rounds_since_prefill < prefill_decode_rounds_) {
                         run_decode_round(membership);
@@ -1311,8 +1517,26 @@ private:
     const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
     const std::uint32_t prefill_decode_rounds_;
+    // Full preemption policy (startup-frozen; evaluation lands in phase P2 of the design).
+    const bool prefill_preemption_;
+    const std::chrono::milliseconds preemption_window_;
+    const double preemption_min_decode_tps_;
+    const std::chrono::milliseconds preemption_min_wait_;
+    const std::uint32_t preemption_min_chunks_;
+    const std::chrono::milliseconds preemption_cooldown_;
+    const std::uint32_t preemption_max_per_request_;
+    const std::uint32_t preemption_force_chunks_;
+    // Policy state: sliding decode-rate window, last suspension instant, and the chunk
+    // residency of the current prefill owner since its latest (re)start.
+    std::deque<DecodeRateSample> decode_rate_samples_;
+    Clock::time_point last_suspension_{};
+    bool ever_suspended_           = false;
+    std::uint32_t owner_chunks_since_start_ = 0;
+    const std::function<void(std::uint64_t, bool, std::uint32_t, std::size_t, std::uint32_t)>
+        prefill_suspension_observer_;
     const std::chrono::milliseconds pending_timeout_;
     const AdmissionResources admission_capacity_;
+    const std::function<void(double, std::uint32_t)> full_batch_decode_observer_;
 
     mutable std::mutex execution_mutex_;
     mutable std::mutex queue_mutex_;

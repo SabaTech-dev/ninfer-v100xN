@@ -13,6 +13,7 @@
 #include "targets/qwen3_6/impl/runtime/dflash_context.h"
 #include "targets/qwen3_6/impl/runtime/linear_state_slots.h"
 #include "targets/qwen3_6/impl/runtime/prefix_identity.h"
+#include "targets/qwen3_6/impl/runtime/schedule.h"
 #include "targets/qwen3_6/impl/runtime/text_context.h"
 #include "targets/qwen3_6/impl/runtime/vision_context.h"
 #include "targets/qwen3_6/impl/runtime/vision_prefill.h"
@@ -32,6 +33,7 @@ using RewriteCheckpointKind = qwen3_6::RewriteCheckpointKind;
 using RewriteCheckpointSpec = qwen3_6::RewriteCheckpointSpec;
 
 struct ArchivedPrefix;
+struct SuspendedPrefill;
 
 using ReusePath = ninfer::PrefixReusePath;
 
@@ -83,6 +85,9 @@ struct RequestPlanImpl<NINFER_QWEN36_VARIANT> {
     NINFER_QWEN36_RUNTIME_NS::MtpBridgeMode mtp_bridge =
         NINFER_QWEN36_RUNTIME_NS::MtpBridgeMode::None;
     std::shared_ptr<const NINFER_QWEN36_RUNTIME_NS::ArchivedPrefix> archived_prefix;
+    // Request-owned continuation of a suspended prefill (full preemption); consumed by the
+    // ReusePath::ResumePrefill branch of start_prefill_lane.
+    std::shared_ptr<const NINFER_QWEN36_RUNTIME_NS::SuspendedPrefill> suspended;
     bool prepare_mtp = false;
     bool capture_prefix_checkpoints = false;
     std::optional<NINFER_QWEN36_RUNTIME_NS::VisionPrefillPlan> vision;
@@ -122,6 +127,9 @@ enum class Lifecycle : std::uint8_t {
     Active,
     Pending,
     Complete,
+    // Diagnostic-only: the lane's Request/SequenceState are torn down; the request itself
+    // waits in the executor's pending queue with its parked continuation.
+    Suspended,
 };
 
 struct RewriteCheckpoint {
@@ -157,6 +165,30 @@ struct PrefixKVChunk {
     std::uint32_t pages = 0;
     std::array<std::vector<std::byte>, kMaximumExecutionDevices> text;
     std::array<std::vector<std::byte>, kMaximumExecutionDevices> backend;
+};
+
+// Exact mid-prefill continuation parked with a suspended request (full preemption). Owns
+// host images in the existing PrefixCheckpoint / PrefixKVChunk formats; never enters
+// prefix_history. Produced complete by suspend_prefill_lane and consumed by the
+// ReusePath::ResumePrefill branch of start_prefill_lane.
+struct SuspendedPrefill {
+    std::uint32_t cursor             = 0; // F: the exact frontier the suffix resumes from
+    std::uint32_t base               = 0; // original reuse base
+    std::uint32_t mtp_valid          = 0;
+    std::uint32_t initial_mtp_extent = 0;
+    std::int32_t rope_delta          = 0;
+    bool prepare_mtp                = false;
+    bool capture_prefix_checkpoints = false;
+    PrefixCheckpoint checkpoint; // GDN slots (all ranks) + rank 0 tail hidden at F
+    std::vector<std::shared_ptr<const PrefixKVChunk>> chunks; // text [+ backend] per rank
+    std::vector<TokenId> ledger;
+    qwen3_6::detail::ResidentPrefixIdentity prefix_identity;
+    // Work already spent before the suspension; re-added to the lane timings on resume so
+    // request_done reports the whole request, with parked wall time kept separately.
+    double prefill_seconds        = 0.0;
+    double vision_seconds         = 0.0;
+    std::size_t host_bytes       = 0; // charged against the lane budget
+    std::uint32_t suspension_count = 0;
 };
 
 struct ArchivedPrefix {
@@ -196,6 +228,7 @@ struct SequenceState {
     Tensor tail_hidden;
     Tensor rewrite_checkpoint_hidden;
     std::uint32_t lane = 0;
+    std::int32_t linear_state_slot = 0;
 
     std::uint32_t execution_frontier = 0;
     std::uint32_t ledger_frontier    = 0;
@@ -230,6 +263,8 @@ struct RequestControl {
     ops::SamplingConfig sampling_host;
     GenerationTimings timings;
     SpeculativeStats speculative_stats;
+    std::uint32_t mtp_draft_limit = 0;
+    int mtp_acceptance_streak = 0;
 
     // Exact-hit output selection needs only the lane's saved tail hidden. Restore the
     // recurrent state and rebuild MTP continuation when decode first consumes them.
@@ -250,6 +285,8 @@ struct RequestControl {
         std::uint32_t cursor             = 0;
         std::uint32_t prompt_tokens      = 0;
         std::uint32_t initial_mtp_extent = 0;
+        // Tail column of the last processed chunk; the suspension checkpoint captures at it.
+        std::uint32_t last_tail_column   = 0;
         double elapsed_seconds           = 0.0;
         bool prepare_mtp                 = false;
         bool capture_prefix_checkpoints  = false;
@@ -284,6 +321,7 @@ struct PeerRuntime {
     std::optional<GdnReplayRecords> replay_records;
     qwen3_6::RoundState io;
     Tensor prefill_hidden;
+    Tensor esp_directions;
     // Rank 1's OWN penalty counters. `ops::SamplingConfig::token_counts` is a raw device pointer,
     // and the MTP round's acceptance runs on both devices (see the replicated-accept note in
     // mtp_impl.h), so rank 1 must never be handed rank 0's. It is not a cache: rank 0 remains the
@@ -300,6 +338,24 @@ struct PeerRuntime {
     qwen3_6::DFlashDecodeIngress* dflash_host_ingress = nullptr;
 };
 
+class CandidateFoldResources {
+public:
+    explicit CandidateFoldResources(const ExecutionContext& execution);
+    ~CandidateFoldResources() noexcept;
+    CandidateFoldResources(const CandidateFoldResources&) = delete;
+    CandidateFoldResources& operator=(const CandidateFoldResources&) = delete;
+
+    [[nodiscard]] std::span<const schedule::CandidateFoldStream> views() const noexcept {
+        return streams_;
+    }
+    void synchronize_noexcept() const noexcept;
+
+private:
+    void release() noexcept;
+    std::array<schedule::CandidateFoldStream, kMaximumExecutionDevices> streams_{};
+    std::array<int, kMaximumExecutionDevices> devices_{};
+};
+
 class ProgramImplCore {
 public:
     ProgramImplCore(const LoadedModelData& model, std::span<const LoadedModelData* const> peer_models,
@@ -311,7 +367,9 @@ public:
                       const runtime::ResolvedExecutionOptions& options);
     [[nodiscard]] RequestPlan plan_request_for_lane(std::uint32_t lane,
                                                     const PreparedPromptData& prompt,
-                                                    const RequestBasePlan& base);
+                                                    const RequestBasePlan& base,
+                                                    const std::shared_ptr<const SuspendedPrefill>&
+                                                        suspended = {});
     [[nodiscard]] bool can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept;
     [[nodiscard]] bool
     can_admit_lane_after_retained_eviction(std::uint32_t lane,
@@ -321,6 +379,13 @@ public:
                                                                 PreparedPromptData&& prompt,
                                                                 RequestPlan&& plan,
                                                                 runtime::TransientRegion transient);
+    // Full preemption: whether the prefill owner may be suspended at its current chunk
+    // boundary (scope guards of the design §8), and the suspension itself (P1).
+    [[nodiscard]] bool can_suspend_lane(std::uint32_t lane) const noexcept;
+    // Tears the prefill owner down at its current chunk boundary and returns its exact
+    // continuation; the owned prompt is moved into prompt_out for the executor to re-queue.
+    [[nodiscard]] SuspendedPrefill suspend_prefill_lane(std::uint32_t lane,
+                                                        PreparedPromptData& prompt_out);
     [[nodiscard]] runtime::PrefillStepResult advance_prefill_lane(std::uint32_t lane);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
@@ -354,6 +419,7 @@ public:
     const std::uint32_t prefix_cache_tokens;
     const std::uint32_t prefill_chunk;
     const std::uint32_t draft_window;
+    const bool adaptive_mtp;
     const RamKvOptions ram_kv;
     const bool volta_long_attention;
     const SpeculativeBackend speculative_backend;
@@ -393,6 +459,8 @@ public:
     // `ExecutionCore::rope_frequency` -> `TextContext`); a null `inv_frequency` IS the native path.
     std::array<DeviceBuffer, kMaximumExecutionDevices> rope_frequency_storage;
     std::array<ops::RopeFrequencyOverride, kMaximumExecutionDevices> rope_frequency{};
+    schedule::ResidualProjectionView residual_projection{};
+    [[nodiscard]] schedule::ExecutionCore execution_core();
     const RopeMode rope_mode;
     const std::uint32_t effective_max_context;
     const double yarn_mscale;
@@ -424,7 +492,12 @@ public:
     void trim_prefix_history();
 
     DecodeGraphFamily ordinary_graphs;
+    std::optional<CandidateFoldResources> mtp_candidate_fold;
     DecodeGraphFamily mtp_graphs;
+    // Shorter proposal graphs share the fixed verifier and workspace. Cache the
+    // last short schedule, with full-width rounds using the regular family.
+    DecodeGraphExecutable adaptive_mtp_graph;
+    std::optional<std::pair<std::size_t, std::uint32_t>> adaptive_mtp_graph_key;
     DecodeGraphFamily dflash_graphs;
 
     PinnedHostBuffer round_host;
@@ -550,6 +623,7 @@ private:
     void unbind_sequence_kv(SequenceState& sequence) noexcept;
     void materialize_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
                                  std::uint32_t backend_tokens = 0);
+    [[nodiscard]] std::uint32_t ram_window_for(std::uint32_t occupied_context) const;
     void refresh_ram_kv(SequenceState& sequence, std::uint32_t frontier);
     [[nodiscard]] std::size_t prefix_checkpoint_bytes() const;
     void save_prefix_checkpoint(SequenceState& sequence, std::uint32_t frontier, const Tensor& hidden);

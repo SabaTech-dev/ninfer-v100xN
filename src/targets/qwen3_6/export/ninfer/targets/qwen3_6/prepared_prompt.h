@@ -128,6 +128,9 @@ public:
     [[nodiscard]] static const PreparedPromptData& view(const PreparedPrompt& prompt);
     [[nodiscard]] static PreparedPromptData& mutable_view(PreparedPrompt& prompt);
     [[nodiscard]] static PreparedPromptData take(PreparedPrompt&& prompt);
+    // Reinstalls an owned prompt into a shell emptied by take() (full preemption returns the
+    // suspended request's prompt to its owner).
+    static void restore(PreparedPrompt& prompt, PreparedPromptData&& data);
 };
 
 } // namespace ninfer::targets::qwen3_6

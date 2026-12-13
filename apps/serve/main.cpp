@@ -63,7 +63,8 @@ int main(int argc, char** argv) {
         ninfer::product::LoadProgressRenderer load_progress(std::cerr,
                                                             std::move(load_progress_options));
         const auto load_start = Clock::now();
-        ninfer::serve::GenerationService service(options, load_progress.callback());
+        ninfer::serve::GenerationService service(options, load_progress.callback(),
+                                                 server.suspension_observer());
         server.attach(service);
         std::ostringstream loaded;
         loaded << "model loaded in "

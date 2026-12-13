@@ -2,6 +2,7 @@
 
 #include "product/media_acquire/acquire.h"
 #include "serve/console_log.h"
+#include "serve/external_vision.h"
 #include "serve/tool_call_parser.h"
 #include "serve/translate.h"
 
@@ -188,6 +189,36 @@ void check_preparation_control(Clock::time_point deadline,
     }
 }
 
+ninfer::PromptInput prepare_input(const GenerationRequest& request,
+                                  const ResolvedPromptSemantics& semantics,
+                                  const ServeOptions& options, const std::string& vision_endpoint,
+                                  Clock::time_point deadline,
+                                  const std::function<bool()>& is_cancelled) {
+    if (request.media_item_count() != 0 && !options.enable_vision && vision_endpoint.empty()) {
+        const std::invalid_argument error("Vision is disabled for this server");
+        throw_invalid_input(error, "vision_disabled");
+    }
+    std::size_t remaining_bytes = std::min(options.max_request_bytes, kMaximumPromptMediaBytes);
+    auto input = to_prompt_input(request, semantics, [&](const ContentPart& part) {
+        if (!vision_endpoint.empty() && part.kind == ContentKind::Video) {
+            throw ApiException({400, "invalid_request_error", "External Vision supports images only",
+                                "messages", "modality_not_supported"});
+        }
+        return acquire_media(part, deadline, is_cancelled, remaining_bytes);
+    });
+    if (!vision_endpoint.empty()) {
+        for (auto& message : input.messages) {
+            for (auto& part : message.parts) {
+                if (part.kind != MessagePartKind::Media) { continue; }
+                MessagePart caption;
+                caption.text = describe_image(options, vision_endpoint, part.media, deadline, is_cancelled);
+                part = std::move(caption);
+            }
+        }
+    }
+    return input;
+}
+
 class ServiceOutputSink final : public ninfer::OutputSink {
 public:
     ServiceOutputSink(const StreamSink& sink, bool filter_tool_calls)
@@ -224,8 +255,10 @@ private:
 
 } // namespace
 
-GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress)
-    : options_(std::move(options)) {
+GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress,
+                                       PrefillSuspensionObserver suspension_observer)
+    : options_(std::move(options)), vision_endpoint_(external_vision_endpoint(options_)),
+      prefill_suspension_observer_(std::move(suspension_observer)) {
     ninfer::EngineOptions engine_options;
     engine_options.artifact_path            = options_.artifact_path;
     engine_options.device                   = options_.device;
@@ -244,15 +277,38 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
     engine_options.prefill_chunk            = options_.prefill_chunk;
     engine_options.prefill_decode_rounds    = options_.prefill_decode_rounds;
+    engine_options.prefill_preemption       = options_.prefill_preemption;
+    engine_options.prefill_preemption_window_ms = options_.prefill_preemption_window_ms;
+    engine_options.prefill_preemption_min_decode_tps =
+        options_.prefill_preemption_min_decode_tps;
+    engine_options.prefill_preemption_min_wait_ms = options_.prefill_preemption_min_wait_ms;
+    engine_options.prefill_preemption_min_chunks  = options_.prefill_preemption_min_chunks;
+    engine_options.prefill_preemption_cooldown_ms = options_.prefill_preemption_cooldown_ms;
+    engine_options.prefill_preemption_max_per_request =
+        options_.prefill_preemption_max_per_request;
     engine_options.kv_cache                 = options_.kv_cache;
     engine_options.ram_kv                   = options_.ram_kv;
     engine_options.prefix_cache_tokens      = options_.prefix_cache_tokens;
     engine_options.volta_long_attention     = options_.volta_long_attention;
     engine_options.volta_fast_decode     = options_.volta_fast_decode;
+    if (!options_.esp_vectors_path.empty()) {
+        auto projection = std::make_shared<EspProjection>();
+        projection->strength = options_.esp_strength.value_or(projection->strength);
+        projection->directions.resize(EspProjection::value_count);
+        std::ifstream vectors(options_.esp_vectors_path, std::ios::binary);
+        const auto bytes = static_cast<std::streamsize>(projection->directions.size() * sizeof(float));
+        if (!vectors.read(reinterpret_cast<char*>(projection->directions.data()), bytes) ||
+            vectors.peek() != std::char_traits<char>::eof() || vectors.bad()) {
+            throw std::invalid_argument("ESP vector file must contain exactly 839680 bytes: " +
+                                        options_.esp_vectors_path);
+        }
+        engine_options.esp_projection = std::move(projection);
+    }
     engine_options.enable_vision            = options_.enable_vision;
     engine_options.vision_device = options_.vision_device;
     engine_options.vision_max_tokens        = options_.vision_max_tokens;
     engine_options.use_cuda_graph           = options_.use_cuda_graph;
+    engine_options.prefill_suspension_observer = prefill_suspension_observer_;
     engine_options.speculative              = options_.speculative;
     engine_options.media_cache_bytes        = options_.media_cache_bytes;
     engine_options.media_live_bytes         = options_.media_live_bytes;
@@ -432,22 +488,12 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
     prepared.enable_thinking                   = semantics.enable_thinking;
     prepared.preserve_thinking                 = semantics.preserve_thinking;
     prepared.preserve_thinking_semantic_change = request.preserve_thinking_semantic_change;
-    const bool request_has_media               = request.media_item_count() != 0;
-    if (request_has_media && !options_.enable_vision) {
-        const std::invalid_argument error("Vision is disabled for this server");
-        throw_invalid_input(error, "vision_disabled");
-    }
     prepared.lifetime = acquire_request_lifetime();
 
     try {
         const auto acquisition_started = Clock::now();
-        std::size_t remaining_media_bytes =
-            std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
-        ninfer::PromptInput input =
-            to_prompt_input(request, semantics, [&](const ContentPart& part) {
-                return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
-                                     remaining_media_bytes);
-            });
+        auto input = prepare_input(request, semantics, options_, vision_endpoint_,
+                                   prepared.lifetime->deadline, is_cancelled);
         prepared.acquisition_seconds =
             std::chrono::duration<double>(Clock::now() - acquisition_started).count();
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
@@ -473,22 +519,11 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
 int GenerationService::count_prompt_tokens(const GenerationRequest& request,
                                            std::function<bool()> is_cancelled) const {
     const auto lifetime = acquire_request_lifetime();
-    const bool request_has_media = request.media_item_count() != 0;
-    if (request_has_media && !options_.enable_vision) {
-        const std::invalid_argument error("Vision is disabled for this server");
-        throw_invalid_input(error, "vision_disabled");
-    }
-    const Clock::time_point deadline =
-        Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
+    const auto deadline = lifetime->deadline;
     const ResolvedPromptSemantics semantics =
         resolve_prompt_semantics(request, options_, prompt_capabilities_);
     try {
-        std::size_t remaining_media_bytes =
-            std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
-        ninfer::PromptInput input =
-            to_prompt_input(request, semantics, [&](const ContentPart& part) {
-                return acquire_media(part, deadline, is_cancelled, remaining_media_bytes);
-            });
+        auto input = prepare_input(request, semantics, options_, vision_endpoint_, deadline, is_cancelled);
         check_preparation_control(deadline, is_cancelled);
         const PreparationControl control{
             .deadline     = deadline,
@@ -542,6 +577,9 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         std::max(0.0, result.timings.total_seconds - result.timings.prepare_seconds);
     outcome.metrics.prefix_cache_hit_tokens     = result.reused_prompt_tokens;
     outcome.metrics.prefix_reuse_path           = result.prefix_reuse_path;
+    outcome.metrics.suspended_seconds           = result.timings.suspended_seconds;
+    outcome.metrics.prefill_suspensions         = result.prefill_suspensions;
+    outcome.metrics.engine_request_id           = result.engine_request_id;
     outcome.metrics.speculative_backend         = result.speculative.backend;
     outcome.metrics.speculative_draft_window    = result.speculative.draft_window;
     outcome.metrics.speculative_rounds          = result.speculative.rounds;

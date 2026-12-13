@@ -27,6 +27,21 @@ ServeOptions parse(std::vector<std::string> arguments) {
 
 int main() {
     int failures = 0;
+    const auto esp = parse({"ninfer-serve", "model.ninfer", "--esp-vectors", "quasar.f32",
+                            "--esp-strength", "0.25", "--tp", "2", "--devices", "0,1"});
+    failures += check(esp.esp_vectors_path == "quasar.f32" && esp.esp_strength == 0.25F,
+                      "ESP vector path and strength did not parse");
+    for (const auto& flags : {std::vector<std::string>{"--esp-strength", "0.25"},
+                              std::vector<std::string>{"--esp-vectors", "v", "--esp-strength", "0"},
+                              std::vector<std::string>{"--esp-vectors", "v", "--esp-strength", "nan"},
+                              std::vector<std::string>{"--esp-vectors", "v", "--esp-strength", "1.01"}}) {
+        std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
+        arguments.insert(arguments.end(), flags.begin(), flags.end());
+        bool rejected = false;
+        try { (void)parse(std::move(arguments)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "invalid ESP options were accepted");
+    }
     const auto capped = parse({"ninfer-serve", "model.ninfer", "--max-output-tokens", "131072",
                                "--default-max-tokens", "131072", "--no-thinking"});
     failures += check(capped.max_output_tokens == 131072 &&
@@ -60,6 +75,50 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "out-of-range decode burst was accepted");
     }
+    // Full preemption is explicit and off by default; its tunables carry the decided defaults
+    // and reject non-positive values only when the feature is armed.
+    failures += check(!defaults.prefill_preemption && defaults.prefill_preemption_window_ms == 5000 &&
+                          defaults.prefill_preemption_min_decode_tps == 4.0 &&
+                          defaults.prefill_preemption_min_wait_ms == 10000 &&
+                          defaults.prefill_preemption_min_chunks == 4 &&
+                          defaults.prefill_preemption_cooldown_ms == 30000 &&
+                          defaults.prefill_preemption_max_per_request == 8,
+                      "preemption must be off by default with the documented tunables");
+    const ServeOptions armed = parse({"ninfer-serve", "model.ninfer", "--prefill-preemption",
+                                      "--prefill-decode-rounds", "8",
+                                      "--prefill-preemption-window-ms", "250",
+                                      "--prefill-preemption-min-decode-tps", "0.5",
+                                      "--prefill-preemption-min-wait-ms", "20",
+                                      "--prefill-preemption-min-chunks", "2",
+                                      "--prefill-preemption-cooldown-ms", "50",
+                                      "--prefill-preemption-max-per-request", "3"});
+    failures += check(armed.prefill_preemption && armed.prefill_decode_rounds == 8 &&
+                          armed.prefill_preemption_window_ms == 250 &&
+                          armed.prefill_preemption_min_decode_tps == 0.5 &&
+                          armed.prefill_preemption_min_wait_ms == 20 &&
+                          armed.prefill_preemption_min_chunks == 2 &&
+                          armed.prefill_preemption_cooldown_ms == 50 &&
+                          armed.prefill_preemption_max_per_request == 3,
+                      "preemption tunables were lost or altered");
+    for (const std::vector<const char*>& invalid :
+         {std::vector<const char*>{"--prefill-preemption-window-ms", "0"},
+          std::vector<const char*>{"--prefill-preemption-min-decode-tps", "0"},
+          std::vector<const char*>{"--prefill-preemption-min-chunks", "0"},
+          std::vector<const char*>{"--prefill-preemption-cooldown-ms", "0"},
+          std::vector<const char*>{"--prefill-preemption-max-per-request", "0"}}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--prefill-preemption", invalid[0],
+                         invalid[1]});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "non-positive preemption bound was accepted");
+    }
+    bool rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--prefill-preemption",
+                     "--prefill-preemption-min-decode-tps", "abc"});
+    } catch (const std::invalid_argument&) { rejected = true; }
+    failures += check(rejected, "non-numeric preemption decode floor was accepted");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--volta-long-attention"}).volta_long_attention &&
                           !defaults.volta_long_attention,
                       "server Volta long attention must be explicit and disabled by default");
@@ -73,6 +132,13 @@ int main() {
                       "CPU Vision device did not parse");
     failures += check(defaults.vision_device == ninfer::VisionDevice::Gpu, "Vision device default is not GPU");
     failures += check(!defaults.enable_vision, "Vision is not disabled by default");
+    const auto external = parse({"ninfer-serve", "model.ninfer", "--vision-api-base-url",
+                                 "http://127.0.0.1:4114/v1", "--vision-api-model", "captioner",
+                                 "--vision-api-key", "external-secret", "--thinking-budget", "512"});
+    failures += check(!external.enable_vision && external.vision_api_model == "captioner" &&
+                          external.thinking_budget == 512 &&
+                          external.startup_argv[7] == "<redacted>",
+                      "external Vision startup or thinking budget did not parse");
     failures += check(defaults.vision_max_tokens == ninfer::kMaximumVisionTokenBudget,
                       "Vision token budget default changed");
     failures += check(defaults.request_log_jsonl.empty(),
@@ -243,6 +309,9 @@ int main() {
               "serve help omits --no-prefix-reuse");
     failures += check(serve_usage_text("ninfer-serve").find("--prefill-decode-rounds") !=
                           std::string::npos, "serve help omits decode burst control");
+    failures += check(serve_usage_text("ninfer-serve").find("--prefill-preemption") !=
+                          std::string::npos,
+                      "serve help omits full preemption");
     failures +=
         check(serve_usage_text("ninfer-serve").find("--preserve-thinking") != std::string::npos,
               "serve help omits --preserve-thinking");
@@ -298,6 +367,32 @@ int main() {
                           ram.ram_kv.budget_bytes == 32000000000ULL,
                       "RAM KV did not separate logical and resident capacity");
     failures += check(defaults.ram_kv.gpu_tokens == 0, "RAM KV unexpectedly enabled by default");
+    const auto ram_batch = parse({"ninfer-serve", "model.ninfer", "--tp", "2", "--devices", "0,1",
+                                  "--max-context", "262144", "--max-concurrency", "2",
+                                  "--ram-kv-window", "32768", "--spec", "mtp", "--draft-tokens", "4",
+                                  "--mtp-adaptive"});
+    failures += check(ram_batch.ram_kv.gpu_tokens == 32768 &&
+                          ram_batch.kv_capacity.explicit_tokens == 65536 &&
+                          ram_batch.speculative.adaptive_mtp && ram_batch.speculative.draft_tokens == 4 &&
+                          ram_batch.pending_timeout_ms == 600000 && ram.pending_timeout_ms == 30000,
+                      "concurrent RAM KV did not set the total GPU capacity or adaptive MTP");
+    const auto ram_deadline = parse({"ninfer-serve", "model.ninfer", "--max-context", "262144",
+                                     "--max-concurrency", "2", "--ram-kv-window", "32768",
+                                     "--pending-timeout-ms", "120000"});
+    failures += check(ram_deadline.pending_timeout_ms == 120000,
+                      "concurrent RAM KV replaced an explicit pending timeout");
+    const auto ram_auto = parse({"ninfer-serve", "model.ninfer", "--max-context", "170000",
+                                  "--max-concurrency", "2", "--ram-kv-window", "auto"});
+    failures += check(ram_auto.ram_kv.gpu_tokens == 100032 &&
+                          ram_auto.kv_capacity.explicit_tokens == 200064 &&
+                          ram_auto.ram_kv.resident_window(85000, 9216) == 50048 &&
+                          ram_auto.ram_kv.resident_window(4096, 9216) == 9216,
+                      "dynamic RAM KV did not apply the 1:1.7 ratio and page alignment");
+    const auto ram_fixed = parse({"ninfer-serve", "model.ninfer", "--max-context", "170000",
+                                   "--ram-kv-window", "32768", "--ram-kv-ratio", "1"});
+    failures += check(ram_fixed.ram_kv.resident_window(170000, 9216) == 32768 &&
+                          ram_fixed.ram_kv.resident_window(16384, 9216) == 16384,
+                      "RAM KV explicit resident cap and ratio were not applied");
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -86,17 +86,41 @@ struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     std::uint32_t draft_tokens = 0;
     ProposalHead proposal_head = ProposalHead::Full;
+    bool adaptive_mtp = false;
 };
 
 struct LoadProgress {
     std::function<void(std::string_view phase, std::uint64_t done, std::uint64_t total)> callback;
 };
 
-// Experimental, approximate RAM-KV retrieval. Zero disables it. The window bounds GPU KV
-// residency; the archive retains the original packed KV bytes, not a second quantization.
+// Experimental, approximate RAM-KV retrieval. The GPU cap is per request and zero disables
+// the feature. The RAM budget covers the original packed KV of all ranks and lanes.
 struct RamKvOptions {
     std::uint32_t gpu_tokens = 0;
     std::uint64_t budget_bytes = 32000000000ULL;
+    double context_per_gpu_token = 1.7;
+
+    // Round up to whole GPU pages after applying the context:resident ratio and prefill floor.
+    [[nodiscard]] std::uint32_t resident_window(std::uint32_t occupied_context,
+                                                std::uint32_t minimum_window) const;
+    [[nodiscard]] static std::uint32_t minimum_window(std::uint32_t chunk,
+                                                      std::uint32_t chunks = 1);
+    [[nodiscard]] static std::uint32_t dense_vision_limit(std::uint32_t chunk,
+                                                          std::uint32_t draft_window) {
+        return minimum_window(chunk) - draft_window;
+    }
+};
+
+// QUASAR v3 ESP calibration. Directions are consecutive unit vectors for zero-based
+// layers 4 through 44. An owning profile is shared by the original Engine and hot reloads.
+struct EspProjection {
+    static constexpr int first_layer = 4;
+    static constexpr int layer_count = 41;
+    static constexpr int hidden_size = 5120;
+    static constexpr std::size_t value_count = layer_count * hidden_size;
+
+    float strength = 0.25F;
+    std::vector<float> directions;
 };
 
 struct EngineOptions {
@@ -105,7 +129,8 @@ struct EngineOptions {
     // Tensor-parallel degree: 1, 2 or 4. Parallel execution requires `devices` to name exactly
     // tp distinct ids of the same compute capability. The 27B package supports TP2 Text/MTP,
     // its optional DFlash2 backend, and Vision; TP4 supports SM70 Qwen3.8 official NVFP4,
-    // QUASAR NVFP4 and native FP8 Text/MTP without Vision. The 35B-A3B package requires TP1.
+    // QUASAR NVFP4 and native FP8 Text/MTP. QUASAR additionally admits TP4 Vision/MTP and
+    // experimental text-only DFlash2. The 35B-A3B package requires TP1.
     int tp = 1;
     // Pipeline degree. PP2 owns complete consecutive layer ranges on two SM70 devices;
     // it requires TP1, one active request, Text, and None/MTP speculation.
@@ -138,15 +163,26 @@ struct EngineOptions {
     // Decode rounds between bounded prefill steps when both phases are runnable (1..64).
     // More rounds favor active streams at the cost of the prefilling request's TTFT.
     std::uint32_t prefill_decode_rounds = 1;
+    // Full preemption (startup-frozen): suspend the prefill owner at a chunk boundary when
+    // decode starves while the queue head waits, releasing its KV pages and transient lease
+    // until re-admission resumes the exact suffix. Off by default.
+    bool prefill_preemption                       = false;
+    std::uint32_t prefill_preemption_window_ms    = 5000; // sliding decode-rate window W
+    double prefill_preemption_min_decode_tps      = 4.0;  // starvation floor (tok/s)
+    std::uint32_t prefill_preemption_min_wait_ms  = 10000; // waiting-head age trigger
+    std::uint32_t prefill_preemption_min_chunks   = 4;     // residency K before eligibility
+    std::uint32_t prefill_preemption_cooldown_ms  = 30000; // global cooldown C
+    std::uint32_t prefill_preemption_max_per_request = 8;  // depth cap S per request
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // Complete-history SM70 TP2/TP4 long attention with coarser KV partitions and FP32 PV.
     // Numerically qualified, not output-bit-equivalent to the default profile.
     bool volta_long_attention          = false;
     // QUASAR SM70 TP1/TP2/TP4 Text/None/MTP: NVFP4 FP32 epilogues and packed MTP W8.
     // On TP1 the optimized proposal head uses the first 65536 artifact shortlist rows.
-    // TP2 DFlash keeps its native W8 drafter arithmetic.
+    // TP2/TP4 DFlash keeps its native W8 drafter arithmetic.
     // Changes arithmetic; independent of the optional complete-history attention profile.
     bool volta_fast_decode             = false;
+    std::shared_ptr<const EspProjection> esp_projection;
     RamKvOptions ram_kv;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
@@ -161,6 +197,21 @@ struct EngineOptions {
     std::uint32_t vision_max_tokens         = kMaximumVisionTokenBudget;
     bool use_cuda_graph                    = true;
     LoadProgress load_progress;
+    // Diagnostic callback on the executor thread after each decode round at max_concurrency.
+    // The callback receives elapsed seconds and committed tokens. It must not reenter the Engine.
+    std::function<void(double, std::uint32_t)> full_batch_decode_observer;
+    // Full preemption diagnostic callback on the executor thread at each suspension (resumed
+    // == false) and resume (resumed == true): engine request id, the chunk frontier the
+    // continuation was parked at or resumed from, parked host bytes, and the request's
+    // suspension index (1-based). It must not reenter the Engine.
+    std::function<void(std::uint64_t, bool, std::uint32_t, std::size_t, std::uint32_t)>
+        prefill_suspension_observer;
+    // Debug-only, 0 by default: when nonzero (and preemption is enabled), the executor
+    // suspends the prefill owner deterministically once it has completed exactly this many
+    // chunks since its latest (re)start, bypassing the starvation/wait/beneficiary policy.
+    // The scope guards and the per-request depth cap still apply. Test seam for the
+    // exactness oracles; never set in production.
+    std::uint32_t prefill_preemption_force_chunks = 0;
 };
 
 enum class SamplingMode : std::uint8_t {
@@ -233,6 +284,7 @@ struct ExecutionOptions {
     SamplingOverrides sampling;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
+    std::optional<std::uint32_t> thinking_budget;
 };
 
 struct OutputOptions {
@@ -441,6 +493,8 @@ struct GenerationTimings {
     double prefill_seconds     = 0.0;
     double decode_seconds      = 0.0;
     double total_seconds       = 0.0;
+    // Wall time the request spent suspended by full preemption; excluded from prefill_seconds.
+    double suspended_seconds   = 0.0;
 };
 
 struct SpeculativeStats {
@@ -460,6 +514,7 @@ enum class PrefixReusePath : std::uint8_t {
     RestoreTurnCheckpoint,
     RestoreResponseCheckpoint,
     RestorePrefixCheckpoint,
+    ResumePrefill,
 };
 
 struct GenerationResult {
@@ -473,6 +528,10 @@ struct GenerationResult {
     PrefixReusePath prefix_reuse_path  = PrefixReusePath::FullReset;
     GenerationTimings timings;
     SpeculativeStats speculative;
+    // Full preemption bookkeeping: how many times this request's prefill was suspended, and
+    // the Engine request id that request_suspended/request_resumed log events carry.
+    std::uint32_t prefill_suspensions = 0;
+    std::uint64_t engine_request_id   = 0;
 };
 
 struct ArenaMemorySummary {
@@ -522,7 +581,7 @@ struct MemorySummary {
     std::size_t cuda_graph_node_count             = 0;
     std::size_t kv_payload_bytes                  = 0;
     std::uint32_t ram_kv_gpu_tokens = 0;
-    std::uint64_t ram_kv_archive_bytes = 0; // Maximum packed archive, summed across ranks.
+    std::uint64_t ram_kv_archive_bytes = 0; // Maximum packed archive across ranks and lanes.
     std::uint64_t ram_kv_transfer_bytes = 0; // Actual H2D+D2H payload, summed across ranks.
     // GDN (linear-attention) recurrent + convolution state for THIS device, head-sharded by tp.
     std::size_t gdn_state_bytes = 0;
@@ -563,6 +622,11 @@ struct RuntimeStats {
     std::uint32_t prefilling_requests   = 0;
     std::uint32_t decode_ready_requests = 0;
     std::uint32_t waiting_requests      = 0;
+    // Full preemption: requests currently parked with a suspended continuation, plus the
+    // cumulative suspension/resume counts.
+    std::uint32_t suspended_requests    = 0;
+    std::uint64_t prefill_suspensions   = 0;
+    std::uint64_t prefill_resumes       = 0;
 };
 
 struct LoadSummary {

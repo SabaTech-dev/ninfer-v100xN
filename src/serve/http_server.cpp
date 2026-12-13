@@ -88,6 +88,7 @@ ThroughputReport make_throughput_report(const ninfer::RuntimeStats& previous,
             current.speculative_drafted_tokens - previous.speculative_drafted_tokens,
         .speculative_accepted_tokens =
             current.speculative_accepted_tokens - previous.speculative_accepted_tokens,
+        .prefill_suspensions = current.prefill_suspensions - previous.prefill_suspensions,
         .scheduler         = current,
     };
 }
@@ -95,7 +96,8 @@ ThroughputReport make_throughput_report(const ninfer::RuntimeStats& previous,
 bool report_has_activity(const ThroughputReport& report) {
     return report.computed_prefill_tokens != 0 || report.committed_decode_tokens != 0 ||
            report.decode_rounds != 0 || report.scheduler.running_requests != 0 ||
-           report.scheduler.waiting_requests != 0;
+           report.scheduler.waiting_requests != 0 || report.prefill_suspensions != 0 ||
+           report.scheduler.suspended_requests != 0;
 }
 
 std::string_view unstreamed_content(const GenerationOutcome& outcome) {
@@ -173,6 +175,15 @@ void HttpServer::log_request_error(const RequestLogContext& context, const std::
 void HttpServer::log_throughput(const ThroughputReport& report) {
     log_line(format_throughput(report));
     request_jsonl_.write_throughput(report);
+}
+
+void HttpServer::log_suspension(std::uint64_t engine_request_id, bool resumed,
+                                std::uint32_t frontier_tokens, std::size_t parked_bytes,
+                                std::uint32_t suspension_index) {
+    log_line(format_suspension(engine_request_id, resumed, frontier_tokens, parked_bytes,
+                               suspension_index));
+    request_jsonl_.write_suspension(engine_request_id, resumed, frontier_tokens, parked_bytes,
+                                    suspension_index);
 }
 
 void HttpServer::run_stats_reporter() {

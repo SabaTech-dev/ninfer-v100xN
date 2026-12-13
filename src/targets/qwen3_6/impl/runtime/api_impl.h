@@ -146,6 +146,38 @@ RequestPlan<Variant> Program<Variant>::plan_request_for_lane(std::uint32_t lane,
 }
 
 template <>
+RequestPlan<Variant> Program<Variant>::plan_request_for_lane(
+    std::uint32_t lane, const PreparedPrompt& prompt, const RequestBasePlan<Variant>& base,
+    const SuspendedPrefill& suspended) {
+    using Continuation = detail::NINFER_QWEN36_RUNTIME_NS::SuspendedPrefill;
+    std::shared_ptr<const Continuation> record;
+    if (suspended.impl_ != nullptr) {
+        record = std::static_pointer_cast<const Continuation>(suspended.impl_);
+    }
+    return impl_->plan_request_for_lane(lane, PreparedPromptAccess::view(prompt), base, record);
+}
+
+template <>
+bool Program<Variant>::can_suspend_lane(std::uint32_t lane) const noexcept {
+    return impl_->can_suspend_lane(lane);
+}
+
+template <>
+SuspendedPrefill Program<Variant>::suspend_prefill_lane(std::uint32_t lane,
+                                                         PreparedPrompt& prompt_out) {
+    using Continuation = detail::NINFER_QWEN36_RUNTIME_NS::SuspendedPrefill;
+    PreparedPromptData data;
+    auto record = impl_->suspend_prefill_lane(lane, data);
+    PreparedPromptAccess::restore(prompt_out, std::move(data));
+    SuspendedPrefill handle;
+    handle.frontier_tokens_ = record.cursor;
+    handle.host_bytes_      = record.host_bytes;
+    handle.impl_ = std::shared_ptr<const void>(
+        std::make_shared<const Continuation>(std::move(record)));
+    return handle;
+}
+
+template <>
 bool Program<Variant>::can_admit_lane(std::uint32_t lane,
                                       const RequestPlan<Variant>& plan) const noexcept {
     return impl_->can_admit_lane(lane, plan);

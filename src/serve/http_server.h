@@ -37,6 +37,17 @@ public:
 
     [[nodiscard]] const std::string& public_model_id() const noexcept { return public_model_id_; }
 
+    // Full preemption diagnostics sink for the GenerationService: console + JSONL records at
+    // each suspension/resume. Handed to the service constructor so the first Engine already
+    // carries it; the callback runs on the executor thread and only touches the log.
+    [[nodiscard]] std::function<void(std::uint64_t, bool, std::uint32_t, std::size_t, std::uint32_t)>
+    suspension_observer() {
+        return [this](std::uint64_t id, bool resumed, std::uint32_t frontier,
+                      std::size_t parked, std::uint32_t index) {
+            log_suspension(id, resumed, frontier, parked, index);
+        };
+    }
+
 private:
     void register_routes();
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
@@ -59,6 +70,9 @@ private:
     void log_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
     void log_request_error(const RequestLogContext& context, const std::string& message);
     void log_throughput(const ThroughputReport& report);
+    void log_suspension(std::uint64_t engine_request_id, bool resumed,
+                        std::uint32_t frontier_tokens, std::size_t parked_bytes,
+                        std::uint32_t suspension_index);
     void run_stats_reporter();
     void stop_stats_reporter();
 

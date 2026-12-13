@@ -127,6 +127,7 @@ ninfer_add_test(ninfer_qwen3_6_frontend_test
 target_include_directories(ninfer_qwen3_6_frontend_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/impl)
+add_test(NAME ninfer_thinking_budget_test COMMAND ninfer_qwen3_6_frontend_test --thinking-budget)
 ninfer_add_test(ninfer_tokenizer_control_test
   SOURCES targets/qwen3_6/test_tokenizer_control.cpp
   NEEDS_SOURCE_DIR
@@ -199,6 +200,14 @@ ninfer_add_test(ninfer_qwen3_8_27b_v100x2_real_test
   LIBRARIES ninfer_engine)
 target_link_libraries(ninfer_qwen3_8_27b_v100x2_real_test PRIVATE CUDA::cudart)
 set_tests_properties(ninfer_qwen3_8_27b_v100x2_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+# Full preemption exactness gate (docs/sabatech/DESIGN-preemption-full.md section 9.1): forced
+# suspension at every probed boundary must reproduce the uninterrupted greedy output exactly.
+ninfer_add_test(ninfer_qwen3_8_27b_prefill_preemption_real_test
+  SOURCES targets/qwen3_6_27b/test_prefill_preemption_real.cpp
+  LIBRARIES ninfer_engine)
+target_link_libraries(ninfer_qwen3_8_27b_prefill_preemption_real_test PRIVATE CUDA::cudart)
+set_tests_properties(ninfer_qwen3_8_27b_prefill_preemption_real_test
   PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 # Explicit artifact/corpus arguments keep this 85K numerical gate out of routine CTest runs.
 add_executable(ninfer_long_attention_real_test targets/qwen3_6_27b/test_long_attention_real.cpp)
@@ -354,6 +363,7 @@ set(ninfer_op_tests
   gelu
   silu_mul
   residual_add
+  residual_projection
   sigmoid_mul
   rmsnorm
   gated_rmsnorm
@@ -446,6 +456,9 @@ ninfer_add_op_test(ninfer_mtp_split_test
 ninfer_add_op_test(ninfer_gqa_attention_test
   SOURCES ops/test_gqa_attention.cpp
   LIBRARIES ninfer_ops)
+add_test(NAME ninfer_gqa_attention_tp4_batch_regression
+  COMMAND ninfer_gqa_attention_test --tp4-batch-regression)
+set_tests_properties(ninfer_gqa_attention_tp4_batch_regression PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_op_test(ninfer_ram_kv_test
   SOURCES ops/test_ram_kv.cpp
   LIBRARIES ninfer_ops)
@@ -618,3 +631,10 @@ if(NOT NINFER_TEST_CUDA_VISIBLE_DEVICES STREQUAL "")
   set_property(TEST ${ninfer_registered_tests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "CUDA_VISIBLE_DEVICES=set:${NINFER_TEST_CUDA_VISIBLE_DEVICES}")
 endif()
+
+# Direct qualification of the TP2 cooperative/packet routes, including Graph replay.
+add_test(NAME ninfer_tp2_published_projection_test COMMAND ninfer_gdn_tp4_test --tp2-published)
+add_test(NAME ninfer_tp2_published_swiglu_test COMMAND ninfer_nvfp4_row_add_sm70_test --tp2-swiglu-only)
+add_test(NAME ninfer_tp2_packet_winner_test COMMAND ninfer_allreduce_tp4_test --tp2-packet)
+set_tests_properties(ninfer_tp2_published_projection_test ninfer_tp2_published_swiglu_test
+  ninfer_tp2_packet_winner_test PROPERTIES SKIP_RETURN_CODE 77)

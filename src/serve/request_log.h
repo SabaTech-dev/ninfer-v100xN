@@ -22,7 +22,7 @@ namespace ninfer::serve {
 // (artifact_type, schema_version, event) tuple for exact equality, so a bump breaks every campaign
 // tool until they are updated in lockstep. Precedent on this branch: `e4a2cac` added five rope
 // fields to `server_start.engine` without a bump, as did the `tp`/`devices` pair after it.
-inline constexpr int kRequestLogSchemaVersion        = 10;
+inline constexpr int kRequestLogSchemaVersion        = 11;
 inline constexpr const char* kRequestLogArtifactType = "ninfer_serve_request_log";
 
 struct RequestLogContext {
@@ -83,6 +83,7 @@ struct ThroughputReport {
     std::uint64_t decode_row_rounds       = 0;
     std::uint64_t speculative_drafted_tokens  = 0;
     std::uint64_t speculative_accepted_tokens = 0;
+    std::uint64_t prefill_suspensions          = 0;
     ninfer::RuntimeStats scheduler;
 };
 
@@ -100,6 +101,9 @@ std::string format_request_rejected(const RequestRejectionLogContext& context);
 std::string format_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
 std::string format_request_error(const RequestLogContext& context, const std::string& message);
 std::string format_throughput(const ThroughputReport& report);
+std::string format_suspension(std::uint64_t engine_request_id, bool resumed,
+                              std::uint32_t frontier_tokens, std::size_t parked_bytes,
+                              std::uint32_t suspension_index);
 
 // Pure JSON formatters are public to repository tests. Each return value is one complete JSON
 // object without a trailing newline.
@@ -121,6 +125,10 @@ std::string format_request_done_json(const std::string& server_instance_id,
                                      std::uint64_t timestamp_unix_ms,
                                      const RequestLogContext& context,
                                      const GenerationOutcome& outcome);
+std::string format_suspension_json(const std::string& server_instance_id,
+                                   std::uint64_t timestamp_unix_ms, std::uint64_t engine_request_id,
+                                   bool resumed, std::uint32_t frontier_tokens,
+                                   std::size_t parked_bytes, std::uint32_t suspension_index);
 std::string format_request_error_json(const std::string& server_instance_id,
                                       std::uint64_t timestamp_unix_ms,
                                       const RequestLogContext& context, const std::string& message);
@@ -154,6 +162,11 @@ public:
     void write_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
     void write_request_error(const RequestLogContext& context, const std::string& message);
     void write_throughput(const ThroughputReport& report);
+    // Full preemption: one record per suspension (resumed == false) and resume. The id is
+    // the Engine request id, also carried by request_done as engine_request_id.
+    void write_suspension(std::uint64_t engine_request_id, bool resumed,
+                          std::uint32_t frontier_tokens, std::size_t parked_bytes,
+                          std::uint32_t suspension_index);
 
 private:
     void append(std::string record);
